@@ -2,6 +2,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/common/simple.h>
+#include <stdarg.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/bsd/bsd_syscall_table.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
@@ -48,9 +49,17 @@ long __unknown_syscall_machdep(int nr, ...)
 	return -ENOSYS;
 }
 
+// Variadic, as base.h declares it to its callers (libkqueue's vnode filter): Darwin's arm64 ABI passes variadic
+// arguments on the stack, so a definition that took them as fixed ones read x1-x6 as the caller left them
+// (inotify_add_watch(0, "", ...) and every vnode watch EINVAL). Like syscall(2), six are read whatever was passed.
 VISIBLE
-int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6)
+int __linux_syscall(int nr, ...)
 {
+	va_list ap;
+	va_start(ap, nr);
+	long a1 = va_arg(ap, long), a2 = va_arg(ap, long), a3 = va_arg(ap, long);
+	long a4 = va_arg(ap, long), a5 = va_arg(ap, long), a6 = va_arg(ap, long);
+	va_end(ap);
 	return linux_syscall(a1, a2, a3, a4, a5, a6, nr);
 }
 
