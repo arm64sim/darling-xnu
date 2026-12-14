@@ -207,7 +207,10 @@ static long x86sim_pid_rusage(int32_t pid, uint32_t flavor, void* buffer)
 	uint64_t ri[58];
 	memset(ri, 0, sizeof(ri));
 	statptr = stat;
-	skip_stat_elems(&statptr, 11); // skip until majflt
+	skip_stat_elems(&statptr, 2); // pid, comm
+	elem = next_stat_elem(&statptr); if (!elem) return -ESRCH;
+	const bool exited = elem[0] == 'Z';
+	skip_stat_elems(&statptr, 8); // until majflt
 	elem = next_stat_elem(&statptr); if (!elem) return -ESRCH;
 	uint64_t majflt = __simple_atoi(elem, NULL);
 	skip_stat_elems(&statptr, 1); // cmajflt
@@ -226,6 +229,10 @@ static long x86sim_pid_rusage(int32_t pid, uint32_t flavor, void* buffer)
 	ri[8] = status_kb(status, "VmRSS") * 1024;                      // ri_resident_size
 	ri[9] = (status_kb(status, "RssAnon") + status_kb(status, "RssShmem")) * 1024; // ri_phys_footprint
 	ri[10] = darling_ns_to_mach(boot_to_monotonic_ns(start * 10000000ULL)); // ri_proc_start_abstime
+	// a process not yet reaped: Linux keeps no exit time, and the one asking (launchd, told of the exit) asks
+	// right away. Left 0, launchd logged how long a job ran as 0 - start ("ran for 12297698399586ms")
+	if (exited)
+		ri[11] = darling_ns_to_mach(darling_monotonic_ns());        // ri_proc_exit_abstime
 	if (flavor >= 4)
 		ri[2 + 28] = status_kb(status, "VmHWM") * 1024;             // ri_lifetime_max_phys_footprint
 	memcpy(buffer, ri, rusage_sizes[flavor]);
