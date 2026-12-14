@@ -538,7 +538,8 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
 	// x86Sim: XNU's mincore truncates addr to a page boundary (and rounds the end up);
 	// Linux fails an unaligned addr with EINVAL. Apple's sqlite fts3_tokenizer() checks
 	// every tokenizer method pointer with mincore(ptr, 8) and traps (ud2) on failure.
-	unsigned long page = 4096;
+	// arm64sim: Linux's page, as the commpage gives it (16K on Asahi): one byte per page of vec, as XNU.
+	unsigned long page = dc_page_size();
 	unsigned long start = (unsigned long) addr & ~(page - 1);
 	len += (unsigned long) addr - start;
 	ret = LINUX_SYSCALL3(__NR_mincore, start, len, vec);

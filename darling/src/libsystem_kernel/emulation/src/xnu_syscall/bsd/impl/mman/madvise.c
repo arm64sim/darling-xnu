@@ -2,6 +2,7 @@
 
 #include <sys/errno.h>
 #include <sys/mman.h>
+#include <mach/vm_page_size.h>
 
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
@@ -13,8 +14,12 @@
 #define MADV_FREE_REUSE 8
 #define MADV_ZERO 11
 
-// Linux's page on x86_64
+// Linux's page: 4K on x86_64; arm64sim: on arm64 the commpage's (mldr takes it from Linux, 16K on Asahi)
+#if defined(__aarch64__) || defined(__arm64__)
+#define LINUX_PAGE_SIZE (vm_page_size ? (unsigned long) vm_page_size : 4096UL)
+#else
 #define LINUX_PAGE_SIZE 4096UL
+#endif
 #define LINUX_MADV_COLD 20
 
 long sys_madvise(void* addr, unsigned long len, int advice)

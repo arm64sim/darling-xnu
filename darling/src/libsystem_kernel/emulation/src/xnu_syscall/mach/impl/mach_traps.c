@@ -28,6 +28,9 @@
 #include <darlingserver/rpc-supplement.h>
 #include <darling/emulation/conversion/common_at.h>
 
+// arm64sim: the task's page, which is Linux's (the commpage's page shift comes from it: 4K on x86-64, 16K on Asahi)
+#define TASK_PAGE_MASK ((vm_page_size ? (unsigned long) vm_page_size : 4096UL) - 1)
+
 #define UNIMPLEMENTED_TRAP() { char msg[] = "Called unimplemented Mach trap: "; write(2, msg, sizeof(msg)-1); write(2, __FUNCTION__, sizeof(__FUNCTION__)-1); write(2, "\n", 1); x86sim_unsupported(__FUNCTION__, 0); }
 
 mach_port_name_t mach_reply_port_impl(void)
@@ -109,9 +112,9 @@ static int ool_free_collect(const mach_msg_header_t* msg, mach_msg_size_t send_s
 				const uint64_t a = (uint64_t) (uintptr_t) o->address;
 				if (n == OOL_FREE_MAX || a + o->size < a)
 					return -1;
-				// as XNU's vm_map_copyin(src_destroy): the whole pages of the range (the task's map pages: 4K)
-				out[n].start = a & ~4095ull;
-				out[n].end = (a + o->size + 4095) & ~4095ull;
+				// as XNU's vm_map_copyin(src_destroy): the whole pages of the range (the task's map pages)
+				out[n].start = a & ~(uint64_t) TASK_PAGE_MASK;
+				out[n].end = (a + o->size + TASK_PAGE_MASK) & ~(uint64_t) TASK_PAGE_MASK;
 				n++;
 			}
 		}
@@ -638,8 +641,8 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 	// Without the maximum-protection table (DARLING_ENFORCE_MAX_PROTECTION unset, handled above when set), Linux has
 	// no maximum protection: each mapping in the range keeps (its protection & new_protection).
 	{
-		unsigned long start = (unsigned long)address & ~4095UL;
-		unsigned long end = ((unsigned long)address + size + 4095UL) & ~4095UL;
+		unsigned long start = (unsigned long)address & ~TASK_PAGE_MASK;
+		unsigned long end = ((unsigned long)address + size + TASK_PAGE_MASK) & ~TASK_PAGE_MASK;
 		if (size == 0)
 			return KERN_SUCCESS;
 		if (end < start)
