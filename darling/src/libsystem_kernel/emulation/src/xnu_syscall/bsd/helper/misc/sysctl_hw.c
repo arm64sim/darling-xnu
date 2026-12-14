@@ -10,6 +10,7 @@
 #include <darling/emulation/linux_premigration/ext/sys/utsname.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/common/string.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 
 extern kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name);
 extern kern_return_t host_info(mach_port_name_t host, int itype, void* hinfo, mach_msg_type_number_t* count);
@@ -259,7 +260,9 @@ sysctl_handler(handle_pagesize)
 	}
 	else
 	{
-		*((int*) old) = 4096; // true on all Darling platforms
+		// the host's (as on a Mac: 16 KB on Apple silicon, which an arm64 Linux host can have too); libc's
+		// getpagesize() and sysconf(_SC_PAGESIZE) come from here, and code that aligns to them must match mprotect's
+		*((int*) old) = (int) native_sysconf(30 /* LINUX_SC_PAGESIZE */);
 
 		// libc's sysconf passes in a `long` for the argument.
 		// Apple's code is actually wrong there because it doesn't check the returned size.
