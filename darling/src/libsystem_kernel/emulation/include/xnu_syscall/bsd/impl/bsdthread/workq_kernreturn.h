@@ -25,6 +25,10 @@ struct wq_kevent_data
 struct timespec;
 
 long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
+// x86Sim: as a workqueue thread is given a kevent batch (kevent_qos.c): drops the events of knotes deleted meanwhile;
+// the late mach messages in it are the thread's until it returns the batch (wq_kevent_returned)
+void wq_kevent_handoff(struct wq_kevent_data* data);
+void wq_kevent_returned(struct wq_kevent_data* data);
 
 int sem_down(int* sem, int timeout);
 void sem_up(int* sem);

@@ -332,6 +332,9 @@ static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 		if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
 			wq_dbg_line("mgr-start", (long) wq_event, flags, workq_sem);
 		sem_down(&workq_sem, -1);
+		// x86Sim: the batch's events are the thread's from here on (XNU's point of no return)
+		if (wq_event != NULL)
+			wq_kevent_handoff(wq_event);
 
 		os_unfair_lock_lock(&workq_parked_lock);
 
@@ -472,6 +475,7 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 				if (nkevents > 0 && returning->events != keventlist)
 					memmove(returning->events, keventlist, nkevents * sizeof(struct kevent_qos_s));
 				returning->nevents = nkevents;
+				wq_kevent_returned(returning); // x86Sim: the batch's late mach messages (kevent_qos.c)
 				if (returning->returned != NULL)
 					returning->returned(returning);
 				else
