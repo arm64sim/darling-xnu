@@ -1,5 +1,6 @@
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/errno.h>
@@ -1103,6 +1104,189 @@ static bool rewrite_arm64_tsd_fault(const struct linux_siginfo* info, struct lin
 #endif
 
 #if defined(__aarch64__) || defined(__arm64__)
+#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/mkdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+
+// arm64sim: the crash record of a simulator program that dies of a signal it has no handler for, as libarm64jit writes
+// it on an x86-64 host (jit.cpp guest_backtrace, host.cpp on_fault): the signal, the registers, and the pc, lr and the
+// frame chain, each named as /proc/self/maps names it ("cache" in the shared cache's window, else the file and its
+// offset), in $X86SIM_A64_LOG/<program>.<pid>.log. x86sim logs, app-state and capture read and symbolicate it there
+// (devctl.rs CRASH_MARKS, Symbolizer). Natively there is no translator, so without this a crash left only its signal.
+static char crashlog_dir[256];
+static char crashlog_exe[128];
+
+static bool crashlog_prefix(const char* s, const char* p, const char** rest)
+{
+	while (*p && *s == *p)
+		s++, p++;
+	if (*p)
+		return false;
+	*rest = s;
+	return true;
+}
+
+// From __libkernel_init: X86SIM_A64_LOG (only a simulator job has it) and the program's name (apple[]'s executable_path)
+void sigexc_crashlog_init(const char* envp[], const char* apple[])
+{
+	extern bool darling_x86sim_arm64;
+	const char *dir = NULL, *exe = NULL, *v;
+	for (size_t i = 0; envp != NULL && envp[i] != NULL; i++)
+		if (crashlog_prefix(envp[i], "X86SIM_A64_LOG=", &v))
+			dir = v;
+	for (size_t i = 0; apple != NULL && apple[i] != NULL; i++)
+		if (crashlog_prefix(apple[i], "executable_path=", &v))
+			exe = v;
+	if (!darling_x86sim_arm64 || dir == NULL || *dir == '\0' || __simple_strlen(dir) >= sizeof(crashlog_dir))
+		return;
+	const char* base = exe;
+	for (const char* p = exe; p != NULL && *p; p++)
+		if (*p == '/')
+			base = p + 1;
+	__simple_snprintf(crashlog_dir, sizeof(crashlog_dir), "%s", dir);
+	__simple_snprintf(crashlog_exe, sizeof(crashlog_exe), "%s", (base != NULL && *base) ? base : "guest");
+}
+
+static unsigned long crashlog_hex(const char** p)
+{
+	unsigned long v = 0;
+	for (;; (*p)++) {
+		char c = **p;
+		if (c >= '0' && c <= '9') v = v * 16 + (c - '0');
+		else if (c >= 'a' && c <= 'f') v = v * 16 + (c - 'a' + 10);
+		else break;
+	}
+	return v;
+}
+
+// The name of address a, as libarm64jit's where(): "<file>+0x<offset in it>", "cache", or "" (nothing mapped there)
+static void crashlog_where(unsigned long a, char* out, size_t outlen)
+{
+	const bool window = a >= 0x180000000UL && a < 0x300000000UL;
+	char buf[2048], line[768];
+	size_t ll = 0;
+	bool found = false;
+	long fd = LINUX_SYSCALL(__NR_openat, -100 /* AT_FDCWD */, "/proc/self/maps", 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+	out[0] = '\0';
+	while (fd >= 0 && !found) {
+		long n = LINUX_SYSCALL(__NR_read, fd, buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		for (long i = 0; i < n && !found; i++) {
+			if (buf[i] != '\n') {
+				if (ll < sizeof(line) - 1)
+					line[ll++] = buf[i];
+				continue;
+			}
+			line[ll] = '\0';
+			ll = 0;
+			// lo-hi perms offset dev inode path
+			const char* p = line;
+			unsigned long lo = crashlog_hex(&p);
+			if (*p++ != '-') continue;
+			unsigned long hi = crashlog_hex(&p);
+			if (a < lo || a >= hi) continue;
+			while (*p == ' ') p++;
+			while (*p && *p != ' ') p++;  // perms
+			while (*p == ' ') p++;
+			unsigned long off = crashlog_hex(&p);
+			for (int field = 0; field < 2; field++) {  // dev, inode
+				while (*p == ' ') p++;
+				while (*p && *p != ' ') p++;
+			}
+			while (*p == ' ') p++;
+			found = true;
+			bool cache = false;
+			const char* rest;
+			for (const char* q = p; *q && !cache; q++)
+				cache = crashlog_prefix(q, "/dyld_sim_shared_cache", &rest);
+			if (window && (*p == '\0' || cache))
+				break;
+			__simple_snprintf(out, outlen, "%s+0x%lx", *p ? p : "anon", a - lo + off);
+		}
+	}
+	if (fd >= 0)
+		LINUX_SYSCALL(__NR_close, fd);
+	if (out[0] == '\0' && window)
+		__simple_snprintf(out, outlen, "cache");
+}
+
+static void crashlog_line(int fd, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static void crashlog_line(int fd, const char* fmt, ...)
+{
+	char b[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = __simple_vsnprintf(b, sizeof(b) - 1, fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return;
+	if (n > (int)sizeof(b) - 2)
+		n = sizeof(b) - 2;
+	// __simple_vsnprintf writes hex digits in upper case; the readers' frame lines take libarm64jit's lower case
+	for (int i = 0; i + 1 < n; i++)
+		if (b[i] == '0' && b[i + 1] == 'x')
+			for (int j = i + 2; j < n && ((b[j] >= '0' && b[j] <= '9') || (b[j] >= 'A' && b[j] <= 'F') || (b[j] >= 'a' && b[j] <= 'f')); j++)
+				if (b[j] >= 'A' && b[j] <= 'F')
+					b[j] += 'a' - 'A';
+	b[n++] = '\n';
+	sys_write(fd, b, n);
+}
+
+// Reads 8 bytes of this process without faulting on a bad frame pointer
+static bool crashlog_read(unsigned long a, unsigned long* v)
+{
+	struct { void* base; unsigned long len; } local = { v, sizeof(*v) }, remote = { (void*)a, sizeof(*v) };
+	return LINUX_SYSCALL(__NR_process_vm_readv, LINUX_SYSCALL0(__NR_getpid), &local, 1, &remote, 1, 0) == sizeof(*v);
+}
+
+static void sigexc_crashlog(int bsd_signum, const struct linux_siginfo* info, const struct linux_ucontext* ctxt)
+{
+	// the signals whose default action is a core, as XNU's sigprop SA_CORE
+	if (crashlog_dir[0] == '\0' || ctxt == NULL || !(bsd_signum == SIGQUIT || bsd_signum == SIGILL || bsd_signum == SIGTRAP ||
+			bsd_signum == SIGABRT || bsd_signum == SIGEMT || bsd_signum == SIGFPE || bsd_signum == SIGBUS ||
+			bsd_signum == SIGSEGV || bsd_signum == SIGSYS))
+		return;
+	char path[512], w[640];
+	const int pid = LINUX_SYSCALL0(__NR_getpid);
+	__simple_snprintf(path, sizeof(path), "%s/%s.%d.log", crashlog_dir, crashlog_exe, pid);
+	sys_mkdir(crashlog_dir, 0777);
+	long fd = sys_openat(-2 /* AT_FDCWD */, path, 0x1000209 /* O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC */, 0644);
+	if (fd < 0)
+		return;
+	const struct linux_gregset* g = &ctxt->uc_mcontext.gregs;
+	const int code = info ? info->si_code : 0;
+	crashlog_where(g->pc, w, sizeof(w));
+	if (code > 0)  // the kernel's: a fault of this thread
+		crashlog_line(fd, "guest fault at pc 0x%llx %s (signal %d, code %d, addr 0x%llx): no guest handler, killing pid %d",
+			g->pc, w, bsd_signum, code, g->fault_address, pid);
+	else
+		crashlog_line(fd, "signal %d sent by pid %d (code %d), no guest action: default action",
+			bsd_signum, info ? info->si_pid : 0, code);
+	for (int i = 0; i < 31; i += 4)
+		crashlog_line(fd, "  x%d 0x%llx x%d 0x%llx x%d 0x%llx x%d 0x%llx", i, g->regs[i], i + 1, i + 1 < 31 ? g->regs[i + 1] : 0,
+			i + 2, i + 2 < 31 ? g->regs[i + 2] : 0, i + 3, i + 3 < 31 ? g->regs[i + 3] : 0);
+	crashlog_line(fd, "  sp 0x%llx pstate 0x%llx", g->sp, g->pstate);
+	crashlog_line(fd, "  #-1 0x%llx %s", g->pc, w);
+	crashlog_where(g->regs[30], w, sizeof(w));
+	crashlog_line(fd, "  lr 0x%llx %s", g->regs[30], w);
+	// deep enough to reach main, as the translator's (x86sim test names a crash's frame by the main executable's)
+	unsigned long fp = g->regs[29], ret, next;
+	for (int k = 0; k < 128 && fp > 0x10000 && !(fp & 7); k++) {
+		if (!crashlog_read(fp + 8, &ret) || !crashlog_read(fp, &next) || ret < 0x1000)
+			break;
+		crashlog_where(ret, w, sizeof(w));
+		crashlog_line(fd, "  #%d 0x%lx %s", k, ret, w);
+		if (next <= fp)
+			break;
+		fp = next;
+	}
+	sys_close(fd);
+}
+#endif
+
+#if defined(__aarch64__) || defined(__arm64__)
 #include <darling/emulation/xnu_syscall/mach/mach_syscall_table.h>
 #define A64_SVC_0x80 0xD4001001u
 
@@ -1386,6 +1570,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 			else
 			{
 				kern_printf("sigexc: emulating default signal effects\n");
+#if defined(__aarch64__) || defined(__arm64__)
+				sigexc_crashlog(bsd_signum, info, ctxt);
+#endif
 				// Set handler to SIG_DFL
 				struct linux_sigaction sa;
 				sa.sa_sigaction = (linux_sig_handler*) NULL; // SIG_DFL

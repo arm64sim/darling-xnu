@@ -95,6 +95,10 @@ extern void psynch_inproc_init(const char* envp[]);
 extern void mach_sq_init(const char* envp[]);
 // how long a thread looks for darlingserver's reply before it sleeps (emulation/.../resources/dserver-rpc-defs.c)
 extern void dserver_rpc_spin_init(const char* envp[]);
+#if defined(__aarch64__) || defined(__arm64__)
+// where a native simulator program's crash record goes (emulation/.../signal/sigexc.c)
+extern void sigexc_crashlog_init(const char* envp[], const char* apple[]);
+#endif
 #endif
 
 void
@@ -134,6 +138,9 @@ __libkernel_init(_libkernel_functions_t fns,
 	psynch_inproc_init(envp);
 	mach_sq_init(envp);
 	dserver_rpc_spin_init(envp);
+#if defined(__aarch64__) || defined(__arm64__)
+	sigexc_crashlog_init(envp, apple);
+#endif
 #else
 	mach_init();
 #endif
