@@ -1009,11 +1009,106 @@ void restart_if_in_restartable_range(struct linux_ucontext* ctxt)
 #endif
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
+// arm64sim: a Darwin TSD base read that no loader rewrote (mldr rewrites the main image and dyld, dyld its own shared
+// cache; nothing rewrites dyld_sim or what it maps: the runtime's dyld cache, apps). The documented sequence
+// `mrs Xt, TPIDRRO_EL0; and Xt, Xt, #~7` (or #0xfffffffffff8, mldr's tsd_rewrite.h) reads 0 here, so the next load
+// or store through Xt faults. In the iOS 27.2 runtime: dyld_sim's os_unfair_lock asserts, and in its cache libdyld's
+// tlv_get_addr (every thread-local variable access).
+// The pair is rewritten where it is, as mldr does (tsd_rewrite.h: `mrs Xt, TPIDR_EL0; ldr Xt, [Xt, #slot]`): once
+// per site and process, and only the patched page becomes private. This fault goes on after the pair with Xt the TSD
+// base, as the udf trap does (the mask leaves the base as it is), so an unpublished slot never loops here.
+// The second word is written first: a thread that runs the half-done pair (`mrs Xt, TPIDRRO_EL0; ldr Xt, [Xt,
+// #slot]`) faults on the ldr with Xt 0 and comes here as well, and so does one that read Xt before the rewrite.
+#define A64_MRS_MASK 0xFFFFFFE0u
+#define A64_MRS_TPIDRRO_EL0 0xD53BD060u
+#define A64_MRS_TPIDR_EL0 0xD53BD040u
+#define A64_AND_CLEAR_LOW3 0x927DF000u // and Xd, Xn, #~7
+#define A64_AND_TSD48 0x927DB000u // and Xd, Xn, #0xfffffffffff8
+#define A64_LDR_X_UOFFSET 0xF9400000u // ldr Xt, [Xn, #imm12 * 8]
+
+static bool write_code_word(uint32_t* at, uint32_t word)
+{
+	// through /proc/self/mem: the page keeps its protection, so other threads running code on it never fault
+	static int mem_fd = -2;
+	if (mem_fd == -2)
+		mem_fd = LINUX_SYSCALL(__NR_openat, -100 /* AT_FDCWD */, "/proc/self/mem", 02000002 /* O_RDWR|O_CLOEXEC */, 0);
+	if (mem_fd >= 0 && LINUX_SYSCALL(__NR_pwrite64, mem_fd, &word, sizeof(word), (uintptr_t) at) == sizeof(word))
+		return true;
+	// no /proc/self/mem: write and execute for a moment
+	const uintptr_t page = (uintptr_t) at & ~((uintptr_t) vm_page_size - 1);
+	if (LINUX_SYSCALL(__NR_mprotect, page, vm_page_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+		return false;
+	__atomic_store_n(at, word, __ATOMIC_RELAXED);
+	LINUX_SYSCALL(__NR_mprotect, page, vm_page_size, PROT_READ | PROT_EXEC);
+	return true;
+}
+
+// The instruction cache sees the new word (not __builtin___clear_cache: the simulator's libcompiler_rt, which binds
+// this library's imports there, has no __clear_cache)
+static void sync_code_word(const uint32_t* at)
+{
+	__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb" : : "r"(at) : "memory");
+}
+
+static bool rewrite_arm64_tsd_fault(const struct linux_siginfo* info, struct linux_ucontext* ctxt)
+{
+	struct linux_gregset* regs = &ctxt->uc_mcontext.gregs;
+	const uintptr_t pc = regs->pc;
+	const unsigned long slot = sys_thread_get_native_tsd_slot_offset();
+	// the pair and the faulting instruction on one page: no read here can fault
+	if ((pc & 3) != 0 || (pc & ((uintptr_t) vm_page_size - 1)) < 4 || slot == ~0UL || (slot & 7) != 0 || slot / 8 > 0xFFF)
+		return false;
+
+	const uint32_t* code = (const uint32_t*) pc;
+	uint32_t* pair = NULL;
+	uint32_t t;
+	// `ldr Xt, [Xt, #slot]`, the rewritten second word (another `ldr Xt, [Xt, #imm]` after a lone read is left alone)
+#define IS_SLOT_LDR(w, t) ((w) == (A64_LDR_X_UOFFSET | (uint32_t) (slot / 8) << 10 | (t) << 5 | (t)))
+	// the ldr of a half-done pair faulted
+	if ((code[-1] & A64_MRS_MASK) == A64_MRS_TPIDRRO_EL0 && IS_SLOT_LDR(code[0], code[-1] & 31))
+	{
+		t = code[-1] & 31;
+		pair = (uint32_t*) &code[-1];
+	}
+	// a load or store through Xt after the pair (either word may be rewritten by now)
+	else if ((pc & ((uintptr_t) vm_page_size - 1)) >= 8 && (code[0] & 0x0A000000u) == 0x08000000u)
+	{
+		t = (code[0] >> 5) & 31;
+		const uint32_t mrs = code[-2], second = code[-1];
+		if ((mrs & A64_MRS_MASK) != A64_MRS_TPIDRRO_EL0 && (mrs & A64_MRS_MASK) != A64_MRS_TPIDR_EL0)
+			return false;
+		if ((mrs & 31) != t || (second != (A64_AND_CLEAR_LOW3 | t << 5 | t) && second != (A64_AND_TSD48 | t << 5 | t) && !IS_SLOT_LDR(second, t)))
+			return false;
+		pair = (uint32_t*) &code[-2];
+	}
+	else
+		return false;
+	if (t == 31 || regs->regs[t] != 0)
+		return false;
+	const uintptr_t base = (uintptr_t) sys_thread_get_tsd_base();
+	if (base == 0)
+		return false;
+
+	const uint32_t want[2] = { A64_MRS_TPIDR_EL0 | t, A64_LDR_X_UOFFSET | (uint32_t) (slot / 8) << 10 | t << 5 | t };
+	if ((pair[1] != want[1] && !write_code_word(&pair[1], want[1])) || (pair[0] != want[0] && !write_code_word(&pair[0], want[0])))
+		return false;
+	sync_code_word(&pair[0]);
+	sync_code_word(&pair[1]);
+	regs->regs[t] = base;
+	regs->pc = (uintptr_t) (pair + 2);
+	return true;
+#undef IS_SLOT_LDR
+}
+#endif
+
 void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 #if defined(__aarch64__) || defined(__arm64__)
 	// Consume the emulated register reads before RPC and Mach exception delivery.
 	if (linux_signum == LINUX_SIGILL && info && emulate_arm64_sigill(info, ctxt))
+		return;
+	if ((linux_signum == LINUX_SIGSEGV || linux_signum == LINUX_SIGBUS) && info && rewrite_arm64_tsd_fault(info, ctxt))
 		return;
 #endif
 	// the same for a signal delivered as a Mach exception, which can stop the thread for long
