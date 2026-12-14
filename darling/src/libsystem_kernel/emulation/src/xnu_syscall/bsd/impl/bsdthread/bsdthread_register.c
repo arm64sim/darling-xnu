@@ -212,7 +212,11 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 	sigexc_thread_setup();
 	// x86Sim: remember where this thread entered _start_wqthread, so a reused thread can
 	// re-enter on the same (empty) stack, see wqueue_entry_point_asm_jump_entry_stack
+#if __x86_64__
 	__asm__ __volatile__ ("movq %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__) || defined(__arm64__)
+	__asm__ __volatile__ ("mov %0, sp" : "=r"(sp));
+#endif
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_ENTRY_SP, sp);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
 	set_thread_handles((uintptr_t) self);
@@ -230,6 +234,7 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 	if (entry_sp == 0)
 		wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
 
+#if __x86_64__
 	register void* arg1 asm("rdi") = self;
 	register int   arg2 asm("esi") = thread_port;
 	register void* arg3 asm("rdx") = stackaddr;
@@ -246,6 +251,29 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
 		[sp] "r"(sp), [entry] "r"(entry)
 	);
+#elif defined(__aarch64__) || defined(__arm64__)
+	register void* arg1 asm("x0") = self;
+	register int   arg2 asm("w1") = thread_port;
+	register void* arg3 asm("x2") = stackaddr;
+	register void* arg4 asm("x3") = item;
+	register int   arg5 asm("w4") = reuse;
+	register int   arg6 asm("w5") = nevents;
+	register uintptr_t sp asm("x9") = entry_sp;
+	register void* entry asm("x16") = wqueue_entry_point;
+
+	// as wqueue_entry_point_asm_jump: no frame record above the entry
+	__asm__ __volatile__ (
+		"mov x29, xzr\n"
+		"mov x30, xzr\n"
+		"mov sp, %[sp]\n"
+		"br %[entry]\n"
+		::
+		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+		[sp] "r"(sp), [entry] "r"(entry)
+	);
+#else
+	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
+#endif
 	__builtin_unreachable();
 }
 

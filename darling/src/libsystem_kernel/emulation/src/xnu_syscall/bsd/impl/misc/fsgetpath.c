@@ -36,7 +36,13 @@ static int fsgp_lock;
 static void fsgp_acquire(void)
 {
 	while (__atomic_exchange_n(&fsgp_lock, 1, __ATOMIC_ACQUIRE))
+	{
+#if defined(__x86_64__) || defined(__i386__)
 		__builtin_ia32_pause();
+#elif defined(__aarch64__)
+		__builtin_arm_yield();
+#endif
+	}
 }
 
 static void fsgp_release(void)
@@ -314,7 +320,7 @@ void fsgetpath_rename_swap_done(int ldfd1, const char* lpath1, const struct fsgp
 
 // x86Sim: whether the item at guest path (lstat'ed into st) answers to objid as its document id (bsdflags.h
 // x86sim_docid_get: one a rename handed over is not its inode number)
-static int fsgp_docid_is(const char* path, const struct stat64* st, unsigned long long objid)
+static int fsgp_docid_is(const char* path, const darling_stat64_t* st, unsigned long long objid)
 {
 	if (objid > 0xffffffffull || !(st->st_flags & 0x40 /* UF_TRACKED */))
 		return 0;
@@ -422,7 +428,7 @@ long sys_fsgetpath(const char* buf, unsigned long size, void* fsid, unsigned lon
 	// rename over it) resolved to whatever now has its path, and an object renamed by another process to its old path
 	if (hit[0])
 	{
-		struct stat64 st;
+		darling_stat64_t st;
 		if (sys_lstat64(hit, &st) == 0 && (st.st_ino == objid || (objid <= 0xffffffffull && (uint32_t) st.st_ino == objid) || fsgp_docid_is(hit, &st, objid)) && (unsigned int) st.st_dev == dev)
 		{
 			__SIZE_TYPE__ len = __simple_strlen(hit);
@@ -449,7 +455,7 @@ long sys_fsgetpath(const char* buf, unsigned long size, void* fsid, unsigned lon
 				for (unsigned int i = 0; i < len; i++)
 					tmp[i] = e->path[i];
 				tmp[len] = 0;
-				struct stat64 st;
+				darling_stat64_t st;
 				// still the same object (a writer may have changed the slot meanwhile, inodes get reused); a document id
 				// (getattrlist ATTR_CMN_DOCUMENT_ID) is the inode's low 32 bits
 				if (e->ino == objid && sys_lstat64(tmp, &st) == 0 && (st.st_ino == objid || (objid <= 0xffffffffull && (uint32_t) st.st_ino == objid) || fsgp_docid_is(tmp, &st, objid)) && (unsigned int) st.st_dev == dev)
@@ -490,7 +496,7 @@ static long fsgetpath_volume_root(const char* buf, unsigned long size, unsigned 
 		for (unsigned int k = 0; k < len; k++)
 			path[k] = e->path[k];
 		path[len] = 0;
-		struct stat64 st;
+		darling_stat64_t st;
 		found = sys_lstat64(path, &st) == 0 && (unsigned int) st.st_dev == dev;
 	}
 	if (!found)
@@ -502,7 +508,7 @@ static long fsgetpath_volume_root(const char* buf, unsigned long size, unsigned 
 			len--;
 		if (len <= 1)
 		{
-			struct stat64 st;
+			darling_stat64_t st;
 			if (sys_lstat64("/", &st) == 0 && (unsigned int) st.st_dev == dev)
 				path[0] = '/', path[1] = 0;
 			break;
@@ -511,7 +517,7 @@ static long fsgetpath_volume_root(const char* buf, unsigned long size, unsigned 
 		for (__SIZE_TYPE__ k = 0; k < len - 1; k++)
 			parent[k] = path[k];
 		parent[len - 1] = 0;
-		struct stat64 st;
+		darling_stat64_t st;
 		if (sys_lstat64(parent, &st) != 0 || (unsigned int) st.st_dev != dev)
 			break;
 		for (__SIZE_TYPE__ k = 0; k < len; k++)

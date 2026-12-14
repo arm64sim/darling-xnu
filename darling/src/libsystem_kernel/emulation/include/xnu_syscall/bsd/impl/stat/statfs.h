@@ -2,6 +2,15 @@
 #define LINUX_STATFS_H
 
 #include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+
+// x86Sim: stat(2) of a Linux path into a struct linux_stat; Linux has no stat(2) on arm64, only fstatat
+#ifdef __NR_stat
+#define LINUX_STAT_PATH(path, st) LINUX_SYSCALL(__NR_stat, path, st)
+#else
+#define LINUX_STAT_PATH(path, st) LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, path, st, 0)
+#endif
 
 long sys_statfs(const char* path, struct bsd_statfs* buf);
 long sys_statfs64(const char* path, struct bsd_statfs64* buf);

@@ -431,7 +431,7 @@ uint32_t _proc_platform(int32_t pid)
 
 	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return 0;
-	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
 		return 0;
 
@@ -490,7 +490,7 @@ static int _proc_exe_uuid(int32_t pid, unsigned char uuid[16])
 
 	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return -1;
-	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
 		return -1;
 

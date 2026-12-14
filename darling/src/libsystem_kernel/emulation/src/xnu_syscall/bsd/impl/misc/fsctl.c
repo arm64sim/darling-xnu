@@ -16,6 +16,7 @@
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/conversion/common_at.h>
 
 
 /*
@@ -94,7 +95,7 @@ static int syncroot_realpath(const char* lpath, char* buf, int size)
 			buf[i] = lpath[i];
 		return n;
 	}
-	long n = LINUX_SYSCALL(__NR_readlink, lpath, buf, size - 1);
+	long n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, lpath, buf, size - 1);
 	if (n <= 0)
 		return -1;
 	buf[n] = 0;

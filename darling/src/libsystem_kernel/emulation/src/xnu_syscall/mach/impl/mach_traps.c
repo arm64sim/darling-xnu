@@ -26,6 +26,7 @@
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
+#include <darling/emulation/conversion/common_at.h>
 
 #define UNIMPLEMENTED_TRAP() { char msg[] = "Called unimplemented Mach trap: "; write(2, msg, sizeof(msg)-1); write(2, __FUNCTION__, sizeof(__FUNCTION__)-1); write(2, "\n", 1); x86sim_unsupported(__FUNCTION__, 0); }
 
@@ -544,7 +545,7 @@ static kern_return_t x86sim_protect_max(unsigned long start, unsigned long end, 
 	struct simple_readline_buf rbuf;
 	char line[512];
 	unsigned long covered = start;
-	int fd = LINUX_SYSCALL(__NR_open, "/proc/self/maps", 0 /* O_RDONLY */);
+	int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/maps", 0 /* O_RDONLY */);
 	if (fd < 0)
 		return KERN_SUCCESS; // can't look: leave it as is (never grant)
 	__simple_readline_init(&rbuf);

@@ -291,7 +291,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 {
 	int rv;
 	struct linux_stat lst;
-	struct stat64 st;
+	darling_stat64_t st;
 	int objfd = -1; // O_PATH descriptor of the object, for its path and directory contents
 	char fullpath[GETATTR_PATH_MAX];
 	const char* name;
@@ -502,7 +502,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 			// an FSNode for an executable. Use the directory of the fd's Linux path.
 			char procpath[32], lpath[GETATTR_PATH_MAX];
 			__simple_sprintf(procpath, "/proc/self/fd/%d", objfd);
-			long n = LINUX_SYSCALL(__NR_readlink, procpath, lpath, sizeof(lpath) - 1);
+			long n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, procpath, lpath, sizeof(lpath) - 1);
 			if (n > 0)
 			{
 				lpath[n] = 0;
