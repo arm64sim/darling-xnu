@@ -19,6 +19,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
 #include <darling/emulation/linux_premigration/ext/syslog.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
@@ -174,6 +175,18 @@ static uint64_t status_kb(const char* status, const char* key)
 	return 0;
 }
 
+// A time since boot as /proc counts it (CLOCK_BOOTTIME: with the time the host was suspended) on mach time's clock
+// (CLOCK_MONOTONIC: without). Taken as it was, a process's start lay in the future after a suspend, and launchd logged
+// how long a job ran as the difference ("ran for 12286872229139ms").
+static uint64_t boot_to_monotonic_ns(uint64_t boot_ns)
+{
+	struct { long sec, nsec; } b, m;
+	if (LINUX_SYSCALL(__NR_clock_gettime, 7 /* CLOCK_BOOTTIME */, &b) != 0 || LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &m) != 0)
+		return boot_ns;
+	int64_t asleep = (b.sec - m.sec) * 1000000000LL + (b.nsec - m.nsec);
+	return asleep <= 0 ? boot_ns : boot_ns > (uint64_t)asleep ? boot_ns - (uint64_t)asleep : 0;
+}
+
 static long x86sim_pid_rusage(int32_t pid, uint32_t flavor, void* buffer)
 {
 	char path[64], stat[1024], status[4096];
@@ -206,12 +219,13 @@ static long x86sim_pid_rusage(int32_t pid, uint32_t flavor, void* buffer)
 	elem = next_stat_elem(&statptr); if (!elem) return -ESRCH;
 	uint64_t start = __simple_atoi(elem, NULL);
 	// ri[0..1] = uuid; then the u64 fields in order (index = 2 + field number)
-	ri[2] = utime * 10000000ULL;                                    // ri_user_time
-	ri[3] = stime * 10000000ULL;                                    // ri_system_time
+	// times in mach time units, as XNU's (24 MHz ticks on arm64); /proc's are clock ticks (USER_HZ, 100 a second)
+	ri[2] = darling_ns_to_mach(utime * 10000000ULL);                // ri_user_time
+	ri[3] = darling_ns_to_mach(stime * 10000000ULL);                // ri_system_time
 	ri[6] = majflt;                                                 // ri_pageins
 	ri[8] = status_kb(status, "VmRSS") * 1024;                      // ri_resident_size
 	ri[9] = (status_kb(status, "RssAnon") + status_kb(status, "RssShmem")) * 1024; // ri_phys_footprint
-	ri[10] = start * 10000000ULL;                                   // ri_proc_start_abstime
+	ri[10] = darling_ns_to_mach(boot_to_monotonic_ns(start * 10000000ULL)); // ri_proc_start_abstime
 	if (flavor >= 4)
 		ri[2 + 28] = status_kb(status, "VmHWM") * 1024;             // ri_lifetime_max_phys_footprint
 	memcpy(buffer, ri, rusage_sizes[flavor]);
@@ -1931,8 +1945,8 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
 	// size was 4096x too small, the CPU times 10^7x.
 	ti->pti_virtual_size = vsize;
 	ti->pti_resident_size = rss * 4096;
-	ti->pti_total_user = utime * 10000000ULL;
-	ti->pti_total_system = stime * 10000000ULL;
+	ti->pti_total_user = darling_ns_to_mach(utime * 10000000ULL);
+	ti->pti_total_system = darling_ns_to_mach(stime * 10000000ULL);
 	// ti->pti_threads_user
 	// ti->pti_threads_system
 	// ti->pti_policy
