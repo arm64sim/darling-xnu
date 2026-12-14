@@ -1102,9 +1102,71 @@ static bool rewrite_arm64_tsd_fault(const struct linux_siginfo* info, struct lin
 }
 #endif
 
+#if defined(__aarch64__) || defined(__arm64__)
+#include <darling/emulation/xnu_syscall/mach/mach_syscall_table.h>
+#define A64_SVC_0x80 0xD4001001u
+
+// x0 (x1) of a Darwin call made through Darling's own dispatchers, which take XNU's trap ABI (x16 = the number,
+// x0-x7 = the arguments) and preserve what a C call preserves: a BSD call answers -errno, a Mach trap its kern_return_t
+static uint64_t call_darwin_dispatcher(bool mach, uint64_t nr, const uint64_t* a, uint64_t* x1_out)
+{
+	register uint64_t x0 __asm__("x0") = a[0], x1 __asm__("x1") = a[1], x2 __asm__("x2") = a[2], x3 __asm__("x3") = a[3];
+	register uint64_t x4 __asm__("x4") = a[4], x5 __asm__("x5") = a[5], x6 __asm__("x6") = a[6], x7 __asm__("x7") = a[7];
+	register uint64_t x16 __asm__("x16") = nr;
+	if (mach)
+		__asm__ volatile("bl __darling_mach_syscall" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7), "+r"(x16)
+			: : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+			"v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
+	else
+		__asm__ volatile("bl __darling_bsd_syscall" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7), "+r"(x16)
+			: : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+			"v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
+	*x1_out = x1;
+	return x0;
+}
+
+// A Darwin system call made with "svc #0x80" by simulator code (IOKit's iokit_user_client_trap is one), which mldr's
+// seccomp filter turned into SIGSYS (linux_seccomp_darwin_svc): an arm64 Linux kernel would have run it as its own
+// syscall x8. Answered as XNU would, through Darling's dispatchers; the registers a svc leaves alone stay as they were
+// (the kernel restores them from the signal frame). As libarm64jit does for the same instruction on an x86-64 host.
+static bool emulate_darwin_svc(const struct linux_siginfo* info, struct linux_ucontext* ctxt)
+{
+	struct linux_gregset* regs = &ctxt->uc_mcontext.gregs;
+	if (info->si_code != 1 /* SYS_SECCOMP */ || (regs->pc & 3) != 0 || ((const uint32_t*) regs->pc)[-1] != A64_SVC_0x80)
+		return false;
+	int64_t nr = (int64_t) regs->regs[16];
+	uint64_t x1 = regs->regs[1];
+	if (nr < 0)
+	{
+		// XNU's Mach trap table has 128 entries; one Darling has none for is kern_invalid's KERN_INVALID_ARGUMENT
+		// (iokit_user_client_trap, the one call these simulators make this way, among them)
+		regs->regs[0] = nr > -128 && __mach_syscall_table[-nr] ? call_darwin_dispatcher(true, (uint64_t) nr, regs->regs, &x1) : 4;
+	}
+	else
+	{
+		int64_t r = (int64_t) call_darwin_dispatcher(false, (uint64_t) nr, regs->regs, &x1);
+		// XNU's BSD convention: the error number with the carry flag set
+		if (r < 0 && r > -4096)
+		{
+			regs->regs[0] = (uint64_t) -r;
+			regs->pstate |= 1ULL << 29;
+		}
+		else
+		{
+			// x1 as it was (libarm64jit's choice too): no call these simulators make this way answers two values
+			regs->regs[0] = (uint64_t) r;
+			regs->pstate &= ~(1ULL << 29);
+		}
+	}
+	return true;
+}
+#endif
+
 void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 #if defined(__aarch64__) || defined(__arm64__)
+	if (linux_signum == LINUX_SIGSYS && info && emulate_darwin_svc(info, ctxt))
+		return;
 	// Consume the emulated register reads before RPC and Mach exception delivery.
 	if (linux_signum == LINUX_SIGILL && info && emulate_arm64_sigill(info, ctxt))
 		return;
