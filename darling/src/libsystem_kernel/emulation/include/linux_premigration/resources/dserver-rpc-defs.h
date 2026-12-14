@@ -14,6 +14,7 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 #include <darlingserver/rpc-supplement.h>
@@ -189,6 +190,10 @@ retry:
 					call_ret = (uintptr_t)LINUX_SYSCALL(__NR_mmap2, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset / 4096);
 #else
 					call_ret = (uintptr_t)LINUX_SYSCALL(__NR_mmap, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
+#endif
+#if defined(__aarch64__)
+					// where sys_mmap places it: below Darwin's arm64 limit (memory entries vm_mapped into this task)
+					call_ret = (uintptr_t)__darling_mmap_place_low((long)call_ret, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
 #endif
 
 					if (mmap_call->fd >= 0) {

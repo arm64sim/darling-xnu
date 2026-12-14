@@ -437,6 +437,20 @@ static void* mmap_low(unsigned long len, int prot, int flags, int fd, long pos)
 		return result;
 	}
 }
+
+// A mapping Linux placed where it chose (not MAP_FIXED / MAP_FIXED_NOREPLACE) above Darwin's arm64 limit moved below
+// it: arm64 Linux places memory near 2^48, and Darwin code takes such an address as invalid (darlingserver's
+// vm_region refuses it, so CoreAnimation dropped every commit with shared memory). `ret` is a Linux mmap result.
+long __darling_mmap_place_low(long ret, unsigned long len, int linux_prot, int linux_flags, int fd, long pos)
+{
+	if (!(linux_flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
+			(unsigned long)ret < (unsigned long)-4096 &&
+			((uintptr_t)ret >= DARWIN_ARM64_MMAP_LIMIT || len > DARWIN_ARM64_MMAP_LIMIT - (uintptr_t)ret)) {
+		LINUX_SYSCALL2(__NR_munmap, ret, len);
+		ret = (long)mmap_low(len, linux_prot, linux_flags, fd, pos);
+	}
+	return ret;
+}
 #endif
 
 void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long long pos)
@@ -484,12 +498,7 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
 #endif
 
 #if defined(__aarch64__) || defined(__arm64__)
-	if (!(linux_flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
-			(uintptr_t)ret < (uintptr_t)-4096 &&
-			((uintptr_t)ret >= DARWIN_ARM64_MMAP_LIMIT || len > DARWIN_ARM64_MMAP_LIMIT - (uintptr_t)ret)) {
-		LINUX_SYSCALL2(__NR_munmap, ret, len);
-		ret = mmap_low(len, linux_prot, linux_flags, fd, pos);
-	}
+	ret = (void*)__darling_mmap_place_low((long)ret, len, linux_prot, linux_flags, fd, pos);
 #endif
 
 	if ((unsigned long)ret > (unsigned long) -4096)

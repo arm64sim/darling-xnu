@@ -2,6 +2,9 @@
 #define LINUX_MMAN_H
 
 void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long long pos);
+#if defined(__aarch64__) || defined(__arm64__)
+long __darling_mmap_place_low(long ret, unsigned long len, int linux_prot, int linux_flags, int fd, long pos);
+#endif
 long sys_munmap(void* addr, unsigned long len);
 long sys_mprotect(void* addr, unsigned long len, int prot);
 long sys_mincore(void* addr, unsigned long len, unsigned char* vec);
