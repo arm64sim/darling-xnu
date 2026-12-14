@@ -121,6 +121,13 @@ __libkernel_init(_libkernel_functions_t fns,
 				darling_x86sim_arm64 = true;
 			}
 		}
+#if defined(__aarch64__) || defined(__arm64__)
+		// arm64sim: on an arm64 host the simulator's arm64 code runs natively, without X86SIM_A64_EXE. Its libSystem
+		// is the runtime's, which calls this directly; Darling's own calls __darling_libkernel_init first.
+		if (_darling_libkernel_functions == NULL) {
+			darling_x86sim_arm64 = true;
+		}
+#endif
 	}
 	mach_init(apple);
 	sigexc_setup();
