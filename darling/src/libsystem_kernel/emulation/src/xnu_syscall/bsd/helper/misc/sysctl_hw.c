@@ -299,10 +299,17 @@ sysctl_handler(handle_cputhreadtype)
 	return 0;
 }
 
+// x86Sim: hw.cpufrequency exists only on Intel Macs. An arm64 process gets ENOENT, as on Apple silicon: by name and by
+// MIB, with *oldlenp left as it was (observed on macOS 27 and in Apple's iOS 27.2 simulator; x86sim's test:
+// tests/arm64/cpufreqprobe.c). Other processes keep the host's value, with the size check the other handlers have.
 sysctl_handler(handle_cpufrequency)
 {
 	int freq = 2400000;
 	char buf[16];
+
+	if (X86SIM_ARM64())
+		return -ENOENT;
+	sysctl_handle_size(sizeof(int));
 
 	if (read_string("/sys/bus/cpu/devices/cpu0/cpufreq/cpuinfo_max_freq", buf, sizeof(buf)))
 		freq = __simple_atoi(buf, NULL);
