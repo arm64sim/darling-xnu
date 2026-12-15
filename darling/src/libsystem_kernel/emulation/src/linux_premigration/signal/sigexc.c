@@ -1242,8 +1242,9 @@ static bool crashlog_read(unsigned long a, unsigned long* v)
 }
 
 // The first NUL-separated entry of /proc/self/<name> that starts with prefix (prefix "" : the first entry), without
-// it, in out. For a record written before __libkernel_init ran (dyld_sim's halts), where envp and apple[] are unknown.
-static bool crashlog_proc_entry(const char* name, const char* prefix, char* out, size_t outlen)
+// it, in out. For a record written before __libkernel_init ran (dyld_sim's halts), where envp and apple[] are unknown;
+// and for settings read where envp isn't at hand (geteuid.c).
+bool sigexc_proc_entry(const char* name, const char* prefix, char* out, size_t outlen)
 {
 	char path[32], buf[1024], cur[512];
 	size_t cl = 0;
@@ -1289,10 +1290,10 @@ void sigexc_crashlog_abort(const char* fn, unsigned int ns, unsigned long long c
 		__simple_snprintf(dir, sizeof(dir), "%s", crashlog_dir);
 		__simple_snprintf(exe, sizeof(exe), "%s", crashlog_exe);
 	} else {
-		if (!crashlog_proc_entry("environ", "X86SIM_A64_LOG=", dir, sizeof(dir)) || dir[0] == '\0')
+		if (!sigexc_proc_entry("environ", "X86SIM_A64_LOG=", dir, sizeof(dir)) || dir[0] == '\0')
 			return;
 		const char* base = "guest";
-		if (crashlog_proc_entry("cmdline", "", arg0, sizeof(arg0)) && arg0[0] != '\0') {
+		if (sigexc_proc_entry("cmdline", "", arg0, sizeof(arg0)) && arg0[0] != '\0') {
 			base = arg0;
 			for (const char* p = arg0; *p; p++)
 				if (*p == '/')

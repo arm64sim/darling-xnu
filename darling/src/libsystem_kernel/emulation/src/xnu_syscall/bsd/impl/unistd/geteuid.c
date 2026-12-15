@@ -23,14 +23,31 @@
 // calls made from libAccessibility's code: launchd_sim's domain is uid 0, and a non-root launchd refused to bootstrap
 // any job. And fileproviderd, which denies all IPCs when geteuid() == 0 ("Running as euid 0. We will keep running, but
 // deny all IPCs."): PHPicker item transfers and FileProvider domains failed.
-#define SIM_USER_EUID 501
+// X86SIM_A64_AX_EUID overrides the 501, as on x86-64 (0: Darling's answer everywhere, as before).
 
 extern bool darling_x86sim_arm64;
+extern bool sigexc_proc_entry(const char* name, const char* prefix, char* out, size_t outlen); // sigexc.c
 extern const struct mach_header_64 __dso_handle;
 
 static uint64_t self_lo, self_hi; // this library's __TEXT
 static uint64_t ax_lo, ax_hi;     // libAccessibility's __TEXT in the runtime's cache; ax_hi 1: not found there
 static int nonroot_process = -1;  // fileproviderd
+static int64_t ax_euid = -1;      // X86SIM_A64_AX_EUID, default 501
+
+static uint32_t sim_user_euid_value(void)
+{
+	if (ax_euid < 0) {
+		char v[16];
+		int64_t n = 501;
+		if (sigexc_proc_entry("environ", "X86SIM_A64_AX_EUID=", v, sizeof(v))) {
+			n = 0;
+			for (const char* p = v; *p >= '0' && *p <= '9'; p++)
+				n = n * 10 + (*p - '0');
+		}
+		ax_euid = n;
+	}
+	return (uint32_t) ax_euid;
+}
 
 // an image's __TEXT, which starts at its header
 static bool text_range(const struct mach_header_64* mh, uint64_t* lo, uint64_t* hi)
@@ -127,8 +144,8 @@ long sys_geteuid(void)
 	int32_t uid;
 	__getuidgid(&uid, NULL);
 #if (defined(__aarch64__) || defined(__arm64__)) && !defined(VARIANT_DYLD)
-	if (uid == 0 && darling_x86sim_arm64 && sim_user_euid())
-		return SIM_USER_EUID;
+	if (uid == 0 && darling_x86sim_arm64 && sim_user_euid_value() != 0 && sim_user_euid())
+		return sim_user_euid_value();
 #endif
 	// uid_t/gid_t are unsigned: return the value zero-extended, so that
 	// ids such as -2 (nobody) are not taken for -errno.
