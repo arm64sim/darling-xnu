@@ -88,9 +88,25 @@ static int host_file_stat(int fd, struct linux_stat* status)
 #endif
 }
 
+// Darling reads the path in user space (sys_openat_common), so a bad one faulted here, where the program's SIGSEGV
+// handler can change nothing: a handler that returns (a Unity player's, after a tap: path 0xca) had the access
+// retried for ever (x86sim#264). One byte is checked: a path that runs into an unmapped page still faults.
+bool dprotected_path_readable(const char* path)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+	char c;
+	struct { const void* base; unsigned long len; } local = { &c, 1 }, remote = { path, 1 };
+	return path == NULL || LINUX_SYSCALL(__NR_process_vm_readv, LINUX_SYSCALL0(__NR_getpid), &local, 1, &remote, 1, 0) == 1;
+#else
+	return true;  // x86-64: libarm64jit checks the simulator's calls
+#endif
+}
+
 long sys_openat_dprotected_np(int fd, const char* path, int flags, int protection_class,
                               int dpflags, int mode, int authfd)
 {
+	if (!dprotected_path_readable(path))
+		return -EFAULT;
 	if (!(dpflags & O_DP_AUTHENTICATE)) {
 		return sys_openat_nocancel(fd, path, flags, mode);
 	}

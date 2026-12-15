@@ -6,6 +6,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
 
 long sys_mkcomplex()
 {
@@ -53,6 +54,8 @@ long sys_copyfile()
 }
 
 long sys_open_dprotected_np(const char* path, int flags, int class, int dpflags, int mode) {
+	if (!dprotected_path_readable(path))
+		return -EFAULT;
 	// just defer to regular sys_open
 	return sys_open_nocancel(path, flags, mode);
 };

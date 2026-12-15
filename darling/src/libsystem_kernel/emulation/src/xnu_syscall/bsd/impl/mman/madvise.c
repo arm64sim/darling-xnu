@@ -33,6 +33,26 @@ long sys_madvise(void* addr, unsigned long len, int advice)
 	if (advice == MADV_ZERO)
 		return -ENOTSUP;
 
+	// arm64sim (as libarm64jit's h_madvise on x86-64): XNU's MADV_FREE (5) and MADV_FREE_REUSABLE (7) give the kernel
+	// the pages of private anonymous memory (contents undefined until written again). libmalloc frees with them (tiny,
+	// small and medium madvise_free, nano, xzone's batches, memory-pressure relief), as do libpas/bmalloc and JSC.
+	// They were a no-op here, so no freed malloc page went back to the host: a process kept its heap's high water for
+	// life. Linux's MADV_FREE is the probe (it takes only private anonymous memory; a range with a file, shared or
+	// memfd mapping in it fails with EINVAL, and XNU's vm_map_reusable_pages skips those too), then MADV_DONTNEED so
+	// the pages go at once (MADV_FREE alone waits for host pressure and stays in the PSS). Whole pages inside the
+	// range only. MADV_FREE_REUSE (8) and MADV_CAN_REUSE (9) are accounting on XNU: 0. Only on arm64: on x86-64 the
+	// simulator's calls never come here (libarm64jit answers them; X86SIM_A64_MADV_FREE=0 sends them here as a no-op).
+#if defined(__aarch64__) || defined(__arm64__)
+	if (advice == MADV_FREE || advice == MADV_FREE_REUSABLE) {
+		unsigned long lo = ((unsigned long) addr + LINUX_PAGE_SIZE - 1) & ~(LINUX_PAGE_SIZE - 1);
+		unsigned long hi = ((unsigned long) addr + len) & ~(LINUX_PAGE_SIZE - 1);
+		if (len <= ~0UL - (unsigned long) addr && hi > lo &&
+			LINUX_SYSCALL(__NR_madvise, lo, hi - lo, 8 /* Linux MADV_FREE */) == 0)
+			LINUX_SYSCALL(__NR_madvise, lo, hi - lo, 4 /* Linux MADV_DONTNEED */);
+		return 0;
+	}
+#endif
+
 	if (advice == MADV_FREE_REUSABLE || advice == MADV_FREE_REUSE)
 		advice = MADV_FREE;
 

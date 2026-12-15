@@ -1241,6 +1241,76 @@ static bool crashlog_read(unsigned long a, unsigned long* v)
 	return LINUX_SYSCALL(__NR_process_vm_readv, LINUX_SYSCALL0(__NR_getpid), &local, 1, &remote, 1, 0) == sizeof(*v);
 }
 
+// The first NUL-separated entry of /proc/self/<name> that starts with prefix (prefix "" : the first entry), without
+// it, in out. For a record written before __libkernel_init ran (dyld_sim's halts), where envp and apple[] are unknown.
+static bool crashlog_proc_entry(const char* name, const char* prefix, char* out, size_t outlen)
+{
+	char path[32], buf[1024], cur[512];
+	size_t cl = 0;
+	bool found = false, skip = false;
+	__simple_snprintf(path, sizeof(path), "/proc/self/%s", name);
+	long fd = LINUX_SYSCALL(__NR_openat, -100 /* AT_FDCWD */, path, 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+	while (fd >= 0 && !found) {
+		long n = LINUX_SYSCALL(__NR_read, fd, buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		for (long i = 0; i < n && !found; i++) {
+			if (buf[i] != '\0') {
+				if (cl < sizeof(cur) - 1)
+					cur[cl++] = buf[i];
+				else
+					skip = true;  // longer than any value wanted here
+				continue;
+			}
+			cur[cl] = '\0';
+			const char* rest;
+			if (!skip && crashlog_prefix(cur, prefix, &rest) && __simple_strlen(rest) < outlen) {
+				__simple_snprintf(out, outlen, "%s", rest);
+				found = true;
+			}
+			cl = 0;
+			skip = false;
+		}
+	}
+	if (fd >= 0)
+		LINUX_SYSCALL(__NR_close, fd);
+	return found;
+}
+
+// arm64sim: why a simulator program aborted, as libarm64jit logs it on x86-64 (handlers.cpp h_abort_with, host.cpp
+// h_helper_abort): "_abort_with_payload: namespace <n> code 0x<c>: <reason>" in $X86SIM_A64_LOG/<program>.<pid>.log.
+// dyld_sim's halts (library or symbol not found, wrong platform) come before libsimshim, which records the others, is
+// loaded; x86sim app-state and the launch checks (appstate.rs abort_reason) show them as why the app died. A halt
+// comes before __libkernel_init too: the folder and the program's name then come from /proc/self.
+void sigexc_crashlog_abort(const char* fn, unsigned int ns, unsigned long long code, const char* reason)
+{
+	char dir[256], exe[128], arg0[512];
+	if (crashlog_dir[0] != '\0') {
+		__simple_snprintf(dir, sizeof(dir), "%s", crashlog_dir);
+		__simple_snprintf(exe, sizeof(exe), "%s", crashlog_exe);
+	} else {
+		if (!crashlog_proc_entry("environ", "X86SIM_A64_LOG=", dir, sizeof(dir)) || dir[0] == '\0')
+			return;
+		const char* base = "guest";
+		if (crashlog_proc_entry("cmdline", "", arg0, sizeof(arg0)) && arg0[0] != '\0') {
+			base = arg0;
+			for (const char* p = arg0; *p; p++)
+				if (*p == '/')
+					base = p + 1;
+		}
+		__simple_snprintf(exe, sizeof(exe), "%s", *base ? base : "guest");
+	}
+	char path[512];
+	const int pid = LINUX_SYSCALL0(__NR_getpid);
+	__simple_snprintf(path, sizeof(path), "%s/%s.%d.log", dir, exe, pid);
+	sys_mkdir(dir, 0777);
+	long fd = sys_openat(-2 /* AT_FDCWD */, path, 0x1000209 /* O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC */, 0644);
+	if (fd < 0)
+		return;
+	crashlog_line(fd, "%s: namespace %u code 0x%llx: %s", fn, ns, code, reason ? reason : "(null)");
+	sys_close(fd);
+}
+
 static void sigexc_crashlog(int bsd_signum, const struct linux_siginfo* info, const struct linux_ucontext* ctxt)
 {
 	// the signals whose default action is a core, as XNU's sigprop SA_CORE
@@ -1309,17 +1379,85 @@ static uint64_t call_darwin_dispatcher(bool mach, uint64_t nr, const uint64_t* a
 	return x0;
 }
 
-// A Darwin system call made with "svc #0x80" by simulator code (IOKit's iokit_user_client_trap is one), which mldr's
-// seccomp filter turned into SIGSYS (linux_seccomp_darwin_svc): an arm64 Linux kernel would have run it as its own
-// syscall x8. Answered as XNU would, through Darling's dispatchers; the registers a svc leaves alone stay as they were
-// (the kernel restores them from the signal frame). As libarm64jit does for the same instruction on an x86-64 host.
+// A system call made from where the simulator's Mach-O code lives, which mldr's seccomp filter turned into SIGSYS
+// (trap_darwin_svc; svc_trampoline.h has the range): an arm64 Linux kernel would have run it as its own syscall x8.
+// "svc #0x80" is a Darwin system call: the shared cache's (IOKit's iokit_user_client_trap) or a program's own (a Unity
+// player's UnityFramework, "mov x16, #0; svc #0x80" for __sysctl, stat64 and getpid). Answered as XNU would, through
+// Darling's dispatchers, as libarm64jit's h_xnu_syscall does on an x86-64 host. XNU's convention
+// (bsd/dev/arm/systemcalls.c): x16 is the number (> 0 BSD, 0 the indirect form: the number in x0; < 0 a Mach trap).
+// A BSD call returns with the carry flag clear, its result in x0 and its second (pipe's) in x1, else 0; or with carry
+// set, the errno in x0 and x1 = 0. A Mach trap's answer is in x0, x1 as it was. The registers a svc leaves alone stay
+// as they were (the kernel restores them from the signal frame).
+// Any other svc there is a Linux system call: x86Sim's guest shims make theirs with "svc #0xffe9" (host/simfb), which
+// an arm64 Linux kernel runs as it is. Run here, from Darling's page; not the calls that need the caller's own stack
+// and registers (no shim makes them).
+#if !defined(VARIANT_DYLD)
+extern uint64_t mach_absolute_time(void);
+extern uint64_t mach_continuous_time(void);
+#endif
+
+// sigprocmask (48) and __pthread_sigmask (329) made with svc #0x80 run inside this SIGSYS handler, whose mask is not
+// the caller's: they read and change the mask the kernel restores when the handler returns (as libarm64jit's
+// h_sigmask does with the guest's). SIGKILL and SIGSTOP can't be blocked.
+static long svc_sigmask(struct linux_ucontext* ctxt, const uint64_t* args)
+{
+	const int how = (int) args[0];
+	const sigset_t* set = (const sigset_t*) args[1];
+	sigset_t* oldset = (sigset_t*) args[2];
+	linux_sigset_t mask = ctxt->uc_sigmask, in;
+	if (set != NULL)
+	{
+		sigset_bsd_to_linux(set, &in);
+		switch (how)
+		{
+			case SIG_BLOCK: mask |= in; break;
+			case SIG_UNBLOCK: mask &= ~in; break;
+			case SIG_SETMASK: mask = in; break;
+			default: return -EINVAL;
+		}
+		mask &= ~((1ull << (LINUX_SIGKILL - 1)) | (1ull << (LINUX_SIGSTOP - 1)));
+	}
+	if (oldset != NULL)
+		sigset_linux_to_bsd(&ctxt->uc_sigmask, oldset);
+	ctxt->uc_sigmask = mask;
+	return 0;
+}
+
 static bool emulate_darwin_svc(const struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 	struct linux_gregset* regs = &ctxt->uc_mcontext.gregs;
-	if (info->si_code != 1 /* SYS_SECCOMP */ || (regs->pc & 3) != 0 || ((const uint32_t*) regs->pc)[-1] != A64_SVC_0x80)
+	if (info->si_code != 1 /* SYS_SECCOMP */ || (regs->pc & 3) != 0)
 		return false;
+	const uint32_t insn = ((const uint32_t*) regs->pc)[-1];
+	if ((insn & 0xFFE0001Fu) != 0xD4000001u) // svc #imm16
+		return false;
+	if (insn != A64_SVC_0x80)
+	{
+		const uint64_t nr = regs->regs[8];
+		if (nr == 220 /* clone */ || nr == 435 /* clone3 */ || nr == 139 /* rt_sigreturn */)
+			regs->regs[0] = (uint64_t) -38; // -ENOSYS
+		else
+		{
+			// with the caller's signal mask, not this handler's: a call that blocks (openurl's and fseventsd's
+			// inotify reads) stays open to signals, as when the kernel ran it directly
+			linux_sigset_t handler_mask;
+			LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &ctxt->uc_sigmask, &handler_mask,
+				sizeof(linux_sigset_t));
+			regs->regs[0] = (uint64_t) linux_syscall(regs->regs[0], regs->regs[1], regs->regs[2], regs->regs[3],
+				regs->regs[4], regs->regs[5], (int) nr);
+			LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &handler_mask, NULL, sizeof(linux_sigset_t));
+		}
+		return true;
+	}
 	int64_t nr = (int64_t) regs->regs[16];
 	uint64_t x1 = regs->regs[1];
+#if !defined(VARIANT_DYLD)
+	if (nr == -3 || nr == -4) // arm64's fast time traps: mach_absolute_time / mach_continuous_time (syscall_sw.h)
+	{
+		regs->regs[0] = nr == -3 ? mach_absolute_time() : mach_continuous_time();
+		return true;
+	}
+#endif
 	if (nr < 0)
 	{
 		// XNU's Mach trap table has 128 entries; one Darling has none for is kern_invalid's KERN_INVALID_ARGUMENT
@@ -1328,17 +1466,28 @@ static bool emulate_darwin_svc(const struct linux_siginfo* info, struct linux_uc
 	}
 	else
 	{
-		int64_t r = (int64_t) call_darwin_dispatcher(false, (uint64_t) nr, regs->regs, &x1);
-		// XNU's BSD convention: the error number with the carry flag set
+		// pipe (42) takes no arguments and answers both descriptors in x0 / x1; Darling's sys_pipe stores them
+		// through its first argument (the indirect form's second)
+		uint64_t a[8];
+		int fds[2] = { -1, -1 };
+		for (int k = 0; k < 8; k++)
+			a[k] = regs->regs[k];
+		const bool pipe = nr == 42 || (nr == 0 && a[0] == 42);
+		if (pipe)
+			a[nr == 0] = (uint64_t) fds;
+		const int64_t call = nr == 0 ? (int64_t) a[0] : nr;
+		int64_t r = call == 48 || call == 329 ? svc_sigmask(ctxt, a + (nr == 0))
+			: (int64_t) call_darwin_dispatcher(false, (uint64_t) nr, a, &x1);
 		if (r < 0 && r > -4096)
 		{
 			regs->regs[0] = (uint64_t) -r;
+			regs->regs[1] = 0;
 			regs->pstate |= 1ULL << 29;
 		}
 		else
 		{
-			// x1 as it was (libarm64jit's choice too): no call these simulators make this way answers two values
-			regs->regs[0] = (uint64_t) r;
+			regs->regs[0] = pipe ? (uint64_t) (uint32_t) fds[0] : (uint64_t) r;
+			regs->regs[1] = pipe ? (uint64_t) (uint32_t) fds[1] : 0;
 			regs->pstate &= ~(1ULL << 29);
 		}
 	}

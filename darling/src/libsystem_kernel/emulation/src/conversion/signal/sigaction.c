@@ -106,7 +106,10 @@ static void siginfo_linux_to_bsd(int linux_signum, const struct linux_siginfo* i
 	const int code = info->si_code;
 
 	memset(binfo, 0, sizeof(*binfo));
-	binfo->si_signo = signum_linux_to_bsd(info->si_signo);
+	// arm64sim: the signal the handler is called for, as XNU's sendsig fills it in. sigexc delivers a protection
+	// fault (Linux SIGSEGV, SEGV_ACCERR) as SIGBUS, as XNU does, and this said SIGSEGV next to it (crash reporters
+	// that read si_signo filed it under the wrong signal)
+	binfo->si_signo = signum_linux_to_bsd(linux_signum);
 	binfo->si_errno = errno_linux_to_bsd(info->si_errno);
 	binfo->si_code = sicode_linux_to_bsd(linux_signum, code);
 

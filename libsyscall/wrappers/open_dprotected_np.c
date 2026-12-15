@@ -59,3 +59,21 @@ open_dprotected_np(const char *path, int flags, int class, int dpflags, ...)
 	}
 	return __open_dprotected_np(path, flags, class, dpflags, mode);
 }
+
+#if defined(DARLING) && defined(__arm64__)
+// arm64sim: XNU's libsyscall has it (the simulator SDK's libsystem_kernel exports it; Foundation's protected writes
+// reach it), Darling's didn't. On x86-64 libarm64jit answers it for the simulator.
+int
+openat_dprotected_np(int fd, const char *path, int flags, int class, int dpflags, ...)
+{
+	int mode = 0;
+
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, dpflags);
+		mode = va_arg(ap, int);
+		va_end(ap);
+	}
+	return __openat_dprotected_np(fd, path, flags, class, dpflags, mode, AUTH_OPEN_NOAUTHFD);
+}
+#endif

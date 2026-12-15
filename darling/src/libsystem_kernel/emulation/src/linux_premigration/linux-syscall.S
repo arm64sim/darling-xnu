@@ -1,5 +1,9 @@
 .text
 
+#if defined(__aarch64__) || defined(__arm64__)
+#include <svc_trampoline.h>
+#endif
+
 #if defined(__ppc__)
 // linux_syscall() converts some arguments first (common/linux_abi.c)
 #define _linux_syscall _linux_syscall_direct
@@ -100,9 +104,12 @@ ___linux_syscall_kernel:
 	// ARM64 Linux syscall convention:
 	// syscall number in x8, arguments in x0-x5, return value in x0
 	// In the C calling convention, the 7th argument (syscall number) is in x6
+	// arm64sim: the svc is made from mldr's page outside the simulator's Mach-O range (svc_trampoline.h), whose
+	// "svc #0; ret" returns to our caller
 	mov  x8, x6
-	svc  #0
-	ret
+	movz x16, #(DARLING_A64_SVC_SYSCALL & 0xffff)
+	movk x16, #(DARLING_A64_SVC_SYSCALL >> 16), lsl #16
+	br   x16
 
 #elif defined(__ppc__)
 

@@ -19,10 +19,18 @@ static void signal_self_thread(int linux_signum)
 	LINUX_SYSCALL(__NR_tgkill, pid, tid, linux_signum);
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
+// arm64sim: sigexc.c (the record x86sim app-state reads, as libarm64jit writes it on x86-64)
+extern void sigexc_crashlog_abort(const char* fn, unsigned int ns, unsigned long long code, const char* reason);
+#endif
+
 long sys_abort_with_payload(unsigned int reason_namespace, unsigned long long reason_code, void *payload, unsigned int payload_size, const char *reason_string, unsigned long long reason_flags)
 {
 	__simple_printf("abort_with_payload: reason: %s; code: %llu\n",
 	                reason_string ? reason_string : "(null)", reason_code);
+#if defined(__aarch64__) || defined(__arm64__)
+	sigexc_crashlog_abort("_abort_with_payload", reason_namespace, reason_code, reason_string);
+#endif
 
 	const linux_sigset_t abrt_bit = 1ull << (LINUX_SIGABRT - 1);
 	linux_sigset_t blocked = 0;

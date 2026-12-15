@@ -11,6 +11,9 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
 
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
+#if defined(__aarch64__) || defined(__arm64__)
+#include <svc_trampoline.h>
+#endif
 
 #include <darlingserver/rpc.h>
 
@@ -161,31 +164,27 @@ __asm__(
 
 #elif defined(__aarch64__) || defined(__arm64__)
 
+// arm64sim: the check and the svc are made from mldr's page outside the simulator's Mach-O range (svc_trampoline.h,
+// the same instructions), so the window is there too
 __asm__(
 	".text\n"
 	".p2align 2\n"
 	".globl _linux_syscall_cancelable\n"
 	".private_extern _linux_syscall_cancelable\n"
 	"_linux_syscall_cancelable:\n"
-	"Lcancelable_start:\n"
-	"	ldrb w9, [x7]\n"
-	"	cbnz w9, Lcancelable_exit\n"
 	"	mov x8, x6\n"
-	"	svc #0\n"
-	"Lcancelable_end:\n"
-	"	ret\n"
-	"Lcancelable_exit:\n"
-	"	mov x0, #-" CANCELABLE_XSTR(LINUX_EINTR) "\n"
-	"	ret\n"
+	"	movz x16, #" CANCELABLE_XSTR(DARLING_A64_SVC_CANCEL_START) " & 0xffff\n"
+	"	movk x16, #" CANCELABLE_XSTR(DARLING_A64_SVC_CANCEL_START) " >> 16, lsl #16\n"
+	"	br x16\n"
 	"\n"
 	".section __DATA,__const\n"
 	".p2align 3\n"
 	".globl _linux_syscall_cancelable_window\n"
 	".private_extern _linux_syscall_cancelable_window\n"
 	"_linux_syscall_cancelable_window:\n"
-	"	.quad Lcancelable_start\n"
-	"	.quad Lcancelable_end\n"
-	"	.quad Lcancelable_exit\n"
+	"	.quad " CANCELABLE_XSTR(DARLING_A64_SVC_CANCEL_START) "\n"
+	"	.quad " CANCELABLE_XSTR(DARLING_A64_SVC_CANCEL_END) "\n"
+	"	.quad " CANCELABLE_XSTR(DARLING_A64_SVC_CANCEL_EXIT) "\n"
 	".text\n"
 );
 

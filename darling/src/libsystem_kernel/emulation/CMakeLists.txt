@@ -36,6 +36,8 @@ include_directories(
 	${CMAKE_SOURCE_DIR}/src/external/darlingserver/include
 	# pef/macbinary.h, the MacBinary rules of LaunchCFMApp (execve_classic.c)
 	${CMAKE_SOURCE_DIR}/src/libpef/include
+	# arm64sim: svc_trampoline.h, the page mldr maps for Darling's own Linux system calls
+	${CMAKE_SOURCE_DIR}/src/startup/mldr/elfcalls
 )
 
 mig(src/other/signal/mach_exc.defs)
