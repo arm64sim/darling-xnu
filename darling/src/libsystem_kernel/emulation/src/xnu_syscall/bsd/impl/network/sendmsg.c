@@ -97,9 +97,9 @@ static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int fla
 
 	// x86Sim: willi/darling-xnu#8: Linux never raises SIGPIPE; XNU's is raised below unless SO_NOSIGPIPE/MSG_NOSIGNAL
 	linux_flags = msgflags_bsd_to_linux(flags) | LINUX_MSG_NOSIGNAL;
-	// x86Sim: a local datagram send never blocks, as on XNU (sockextra.h)
-	const int unix_dgram = sockextra_unix_dgram(socket);
-	if (unix_dgram)
+	// a local datagram send never blocks, as on XNU
+	bool local_datagram = socket_is_local_datagram(socket);
+	if (local_datagram)
 		linux_flags |= LINUX_MSG_DONTWAIT;
 
 #ifdef __NR_socketcall
@@ -110,7 +110,7 @@ static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int fla
 
 	if (ret < 0) {
 		ret = errno_linux_to_bsd(ret);
-		if (unix_dgram && ret == -EAGAIN)
+		if (local_datagram && ret == -EAGAIN)
 			ret = -ENOBUFS;
 		// XNU's error, and its SIGPIPE: Linux raised none (socktables.h)
 		ret = socket_send_failed(socket, ret, flags & BSD_MSG_NOSIGNAL, 0);

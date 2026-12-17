@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <sys/errno.h>
+#include <sys/sys_domain.h>
 
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
 #include <darling/emulation/common/base.h>
@@ -11,6 +12,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/time/gettimeofday.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/kernel_control.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockopt_extra.h>
@@ -34,6 +36,12 @@ long sys_setsockopt(int fd, int level, int optname, const void* optval, int optl
 
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_sockopt(fd, 1, level, optname, (void*) optval, &optlen, &route_ret))
 		return route_ret;
+
+	if (level == SYSPROTO_CONTROL) {
+		ret = kernel_control_setsockopt(fd, optname, optval, optlen);
+		if (ret != -ENOTTY)
+			return ret;
+	}
 
 	// XNU's SOF_NOSIGPIPE (sooptcopyin() of an int)
 	if (level == BSD_SOL_SOCKET && optname == BSD_SO_NOSIGNAL) {

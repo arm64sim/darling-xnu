@@ -89,21 +89,14 @@ EXPORT mach_msg_return_t mach_msg2_internal(void* data, mach_msg_option64_t opti
 	return mr;
 }
 
-EXPORT void voucher_mach_msg_clear(mach_msg_header_t* msg)
-{
-	msg->msgh_voucher_port = MACH_PORT_NULL;
-	msg->msgh_bits &= ~MACH_MSGH_BITS_VOUCHER_MASK;
-}
+// voucher_mach_msg_*: libsyscall/wrappers/voucher_mach_msg.c (upstream Darling, through libdispatch's handlers)
 
 /* --- eventlinks and work intervals (used by os_workgroup) --------------- */
 
 // x86Sim: mach_eventlink_create / destroy / associate / disassociate are the MIG routines (libsyscall mach_eventlink.defs)
 // now, served by darlingserver's XNU; they were KERN_NOT_SUPPORTED stubs here.
 
-EXPORT int work_interval_instance_set_complexity(void* instance, uint8_t high, uint8_t low)
-{
-	return 0;
-}
+// work_interval_instance_*: libsyscall/wrappers/work_interval.c (upstream Darling, through darlingserver)
 
 /* --- file system -------------------------------------------------------- */
 
@@ -113,24 +106,9 @@ EXPORT int work_interval_instance_set_complexity(void* instance, uint8_t high, u
 
 // mkfifoat and mknodat are real syscalls now (553, 554; libsyscall's _mkfifoat.S / _mknodat.S, upstream Darling)
 
-// x86Sim: kept in the attributes for the child (emulation process/posix_spawn.c, helper/misc/dataless.c): launchd's
-// xpcproxy gives apps "dataless file mode" (ON) and other jobs OFF
-extern int x86sim_spawnattr_set_dataless(void* attr, int policy);
-EXPORT int posix_spawnattr_setdataless_iopolicy_np(void* attr, int policy)
-{
-	return x86sim_spawnattr_set_dataless(attr, policy);
-}
+// posix_spawnattr_setdataless_iopolicy_np: libsyscall/wrappers/spawn/posix_spawn.c (upstream Darling); the child applies
+// the policy (emulation process/posix_spawn.c, helper/misc/dataless.c): launchd's xpcproxy gives apps "dataless file
+// mode" (ON) and other jobs OFF
 
-/* --- Skywalk channels (user-space networking): unsupported ------------- */
-// os_channel_attr_*: libsyscall/wrappers/skywalk/channel_attributes.c (upstream Darling)
-
-EXPORT void* os_channel_create_extended(const void* uuid, uint32_t port, int dir, int ring, void* attr) { return NULL; }
-EXPORT int os_channel_get_fd(void* channel) { return -1; }
-EXPORT int os_channel_read_attr(void* channel, void* attr) { return ENOTSUP; }
-EXPORT void* os_channel_rx_ring(void* channel, uint32_t ring_id) { return NULL; }
-EXPORT void* os_channel_tx_ring(void* channel, uint32_t ring_id) { return NULL; }
-EXPORT uint32_t os_channel_ring_id(void* channel, int type) { return 0; }
-EXPORT int os_channel_sync(void* channel, int mode) { return ENOTSUP; }
-EXPORT void* os_channel_get_next_slot(void* ring, void* slot, void* prop) { return NULL; }
-EXPORT int os_channel_advance_slot(void* ring, void* slot) { return ENOTSUP; }
-EXPORT void os_channel_set_slot_properties(void* ring, void* slot, const void* prop) { }
+/* --- Skywalk channels (user-space networking) ---------------------------- */
+// os_channel_attr_* and os_channel_*: libsyscall/wrappers/skywalk/ (upstream Darling)

@@ -10,6 +10,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
 #include <darling/emulation/common/sigsafe_lock.h> // x86Sim
+#include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
 
 struct timespec
 {
@@ -153,17 +154,16 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
 // "_dlock_wait.cold" SIGILL in Safari's WBSHistoryServiceStore load.
 long sys_ulock_wait2(uint32_t operation, void* addr, uint64_t value, uint64_t timeout, uint64_t value2)
 {
+	// ULF_DEADLINE: the timeout is an absolute deadline in mach_absolute_time units. One already past is the shortest
+	// wait rather than an immediate timeout: the value comparison still has to happen, atomically with the sleep.
 	if (operation & XNU_ULF_DEADLINE)
 	{
-		struct timespec now;
-		LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC: Darling's mach_absolute_time, 1 ns ticks */, &now);
-		uint64_t n = (uint64_t) now.tv_sec * 1000000000ull + now.tv_nsec;
-		if (timeout == 0)
-			timeout = 0;
-		else if (timeout <= n)
-			timeout = 1; // already past: wait as short as possible, then time out
-		else
-			timeout -= n;
+		if (timeout != 0)
+		{
+			uint64_t now_ns = darling_monotonic_ns();
+			uint64_t deadline_ns = darling_mach_to_ns(timeout);
+			timeout = (deadline_ns > now_ns) ? (deadline_ns - now_ns) : 1;
+		}
 		operation &= ~XNU_ULF_DEADLINE;
 	}
 	return ulock_wait_ns(operation, addr, value, timeout);

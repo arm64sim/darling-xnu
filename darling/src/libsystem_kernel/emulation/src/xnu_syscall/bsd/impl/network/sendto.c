@@ -55,9 +55,13 @@ static long sys_sendto_common(int fd, const void* buffer, unsigned long length,
 
 	// x86Sim: willi/darling-xnu#8: Linux never raises SIGPIPE; XNU's is raised below unless SO_NOSIGPIPE/MSG_NOSIGNAL
 	linux_flags = msgflags_bsd_to_linux(flags) | LINUX_MSG_NOSIGNAL;
-	// x86Sim: a local datagram send never blocks, as on XNU (sockextra.h)
-	const int unix_dgram = sockextra_unix_dgram(fd);
-	if (unix_dgram)
+	// a local datagram send never blocks, as on XNU: a full receiver fails it with ENOBUFS (uipc_send()'s
+	// sbappendaddr()), where Linux sleeps until there is room. x86Sim: launchd_sim's dispatch workers log
+	// (os_log_simple_send()) into launchd_sim's own CoreSimulator log socket; on a first boot they filled it, slept in
+	// sendto() with no worker left to drain it, and launchd_sim stopped answering bootstrap check-ins: every process
+	// hung in libxpc's initializer (also sendmsg.c)
+	bool local_datagram = socket_is_local_datagram(fd);
+	if (local_datagram)
 		linux_flags |= LINUX_MSG_DONTWAIT;
 
 #ifdef __NR_socketcall
@@ -71,7 +75,7 @@ static long sys_sendto_common(int fd, const void* buffer, unsigned long length,
 
 	if (ret < 0) {
 		ret = errno_linux_to_bsd(ret);
-		if (unix_dgram && ret == -EAGAIN)
+		if (local_datagram && ret == -EAGAIN)
 			ret = -ENOBUFS;
 		// XNU's error, and its SIGPIPE: Linux raised none (socktables.h)
 		ret = socket_send_failed(fd, ret, flags & BSD_MSG_NOSIGNAL, 0);

@@ -46,6 +46,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makefd.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/x86sim_memfd.h> // x86Sim
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makeport.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/work_interval_ctl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fsctl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fsgetpath.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/getentropy.h>
@@ -564,7 +565,7 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[485] = sys_guarded_write_np, // x86Sim
 	[486] = sys_guarded_pwrite_np, // x86Sim
 	[487] = sys_guarded_writev_np, // x86Sim
-	[499] = sys_work_interval_ctl, // x86Sim: see x86sim_memfd.c
+	[499] = sys_work_interval_ctl,
 	[500] = sys_getentropy,
 	[501] = sys_necp_open,
 	[502] = sys_necp_client_action,

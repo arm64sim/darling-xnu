@@ -99,6 +99,8 @@ extern void dserver_rpc_spin_init(const char* envp[]);
 // where a native simulator program's crash record goes (emulation/.../signal/sigexc.c)
 extern void sigexc_crashlog_init(const char* envp[], const char* apple[]);
 #endif
+// reads the switch of the arm64 instruction emulation (emulation/.../signal/arm64_insn_emu.c)
+extern void arm64_insn_emu_init(const char* envp[]);
 #endif
 
 void
@@ -141,6 +143,7 @@ __libkernel_init(_libkernel_functions_t fns,
 #if defined(__aarch64__) || defined(__arm64__)
 	sigexc_crashlog_init(envp, apple);
 #endif
+	arm64_insn_emu_init(envp);
 #else
 	mach_init();
 #endif

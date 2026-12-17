@@ -357,23 +357,36 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
 		{
 			return _proc_pidonfo_uniqinfo(pid, buffer, bufsize);
 		}
+		case PROC_PIDPLATFORMINFO:
+		{
+			if (bufsize < (int32_t)PROC_PIDPLATFORMINFO_SIZE)
+				return -ENOMEM;
+			int ret = dserver_rpc_get_executable_platform(pid, buffer);
+			if (ret < 0)
+				return errno_linux_to_bsd(ret);
+			return PROC_PIDPLATFORMINFO_SIZE;
+		}
 		case PROC_PIDTBSDINFO:
 		{
 			return _proc_pidinfo_tbsdinfo(pid, buffer, bufsize);
 		}
-		case PROC_PIDT_BSDINFOWITHUNIQID: // x86Sim
+		case PROC_PIDT_BSDINFOWITHUNIQID:
 		{
-			struct proc_bsdinfowithuniqid* info = buffer;
-			long ret;
-			if (bufsize < sizeof(*info))
-				return -ENOSPC;
-			ret = _proc_pidinfo_tbsdinfo(pid, &info->pbsd, sizeof(info->pbsd));
-			if (ret < 0)
-				return ret;
-			ret = _proc_pidonfo_uniqinfo(pid, &info->p_uniqidentifier, sizeof(info->p_uniqidentifier));
-			if (ret < 0)
-				return ret;
-			return sizeof(*info);
+			struct proc_bsdinfowithuniqid info = {0};
+			if (bufsize < (int32_t)sizeof(info))
+				return -ENOMEM;
+			if (buffer == NULL)
+				return -EFAULT;
+
+			long result = _proc_pidinfo_tbsdinfo(pid, &info.pbsd, sizeof(info.pbsd));
+			if (result < 0)
+				return result;
+			result = _proc_pidonfo_uniqinfo(pid, &info.p_uniqidentifier, sizeof(info.p_uniqidentifier));
+			if (result < 0)
+				return result;
+
+			memcpy(buffer, &info, sizeof(info));
+			return sizeof(info);
 		}
 		case PROC_PIDTHREADINFO:
 		{
@@ -398,17 +411,6 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
 		case PROC_PIDLISTTHREADS:
 		{
 			return _proc_pidinfo_listthreads(pid, buffer, bufsize);
-		}
-		case 30: // PROC_PIDPLATFORMINFO (x86Sim)
-		{
-			uint32_t platform;
-			if (bufsize < sizeof(uint32_t))
-				return -ENOMEM;
-			platform = _proc_platform(pid);
-			if (platform == 0)
-				return -ESRCH;
-			*(uint32_t*) buffer = platform;
-			return sizeof(uint32_t);
 		}
 		case 25: // PROC_PIDEXITREASONBASICINFO (x86Sim): no exit reasons are recorded. launchd_sim asks for every exited
 			// job and takes ENOENT as "none"; ENOTSUP made it assert at each exit ("launchd_sim + 186420 ... 0x2d").
@@ -573,89 +575,24 @@ long sys_proc_info_extended_id(uint32_t callnum, int32_t pid, uint32_t flavor, u
 static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
 {
 #ifndef VARIANT_DYLD
-	char path[64], stat[1024];
-	char *statptr;
-	const char* elem;
-	unsigned long long starttime;
-	int32_t ppid;
+	struct proc_uniqidentifierinfo info = {0};
 
-	struct proc_uniqidentifierinfo* info = (struct proc_uniqidentifierinfo*) buffer;
+	if (bufsize < (int32_t)sizeof(info))
+		return -ENOMEM;
+	if (!buffer)
+		return -EFAULT;
 
-	if (bufsize < sizeof(*info))
-		return -ENOSPC;
+	// Use the process identity that darlingserver records in the task's audit token.
+	int ret = dserver_rpc_get_process_unique_identifiers(pid, info.p_uuid,
+		&info.p_uniqueid, &info.p_puniqueid, &info.p_idversion);
+	if (ret != 0)
+		return errno_linux_to_bsd(ret);
 
-	memset(buffer, 0, bufsize);
-
-	if (_proc_exe_uuid(pid, info->p_uuid) != 0)
-		memcpy(info->p_uuid, fakeuuid, sizeof(info->p_uuid));
-
-	// x86Sim: p_idversion, the pid version a process's audit token carries (darlingserver: val[7]). logd keys every
-	// process's log records by (pid, pid version) from the audit token; readers ask for it here (OSLogStore of the
-	// current process found nothing while this was 0).
-	{
-		extern mach_port_t mach_task_self_;
-		extern kern_return_t task_name_for_pid(mach_port_t, int, mach_port_t*);
-		extern kern_return_t task_info(mach_port_t, int, int*, unsigned int*);
-		extern kern_return_t mach_port_deallocate(mach_port_t, mach_port_t);
-		mach_port_t name = MACH_PORT_NULL;
-		if (task_name_for_pid(mach_task_self_, pid, &name) == KERN_SUCCESS && name != MACH_PORT_NULL)
-		{
-			audit_token_t token;
-			unsigned int count = sizeof(token) / sizeof(int);   // TASK_AUDIT_TOKEN_COUNT
-			if (task_info(name, 15 /* TASK_AUDIT_TOKEN */, (int*) &token, &count) == KERN_SUCCESS)
-				info->p_idversion = (int32_t) token.val[7];
-			mach_port_deallocate(mach_task_self_, name);
-		}
-	}
-
-	//////////////////////////
-	// Read info for pid    //
-	//////////////////////////
-
-	__simple_sprintf(path, "/proc/%d/stat", pid);
-	if (!read_string(path, stat, sizeof(stat)))
-		return -ESRCH;
-
-	statptr = stat;
-	skip_stat_elems(&statptr, 3); // skip until ppid
-
-	elem = next_stat_elem(&statptr);
-	if (!elem)
-		return -EINVAL;
-
-	ppid = __simple_atoi(elem, NULL);
-
-	skip_stat_elems(&statptr, 17); // skip until starttime
-	elem = next_stat_elem(&statptr);
-
-	if (!elem)
-		return -EINVAL;
-
-	starttime = __simple_atoi(elem, NULL);
-	info->p_uniqueid = starttime << 16;
-	info->p_uniqueid |= (pid & 0xffff);
-
-	//////////////////////////
-	// Read info for ppid   //
-	//////////////////////////
-
-	__simple_sprintf(path, "/proc/%d/stat", ppid);
-	if (!read_string(path, stat, sizeof(stat)))
-		return -ESRCH;
-
-	statptr = stat;
-	skip_stat_elems(&statptr, 21); // skip until starttime
-	elem = next_stat_elem(&statptr);
-
-	if (!elem)
-		return -EINVAL;
-
-	starttime = __simple_atoi(elem, NULL);
-	info->p_puniqueid = starttime << 16;
-	info->p_puniqueid |= (ppid & 0xffff);
-
+	memcpy(buffer, &info, sizeof(info));
+	return sizeof(info);
+#else
+	return -ENOTSUP;
 #endif
-	return sizeof(struct proc_uniqidentifierinfo); // x86Sim: XNU returns the structure size
 }
 
 // glibc bits/confname.h

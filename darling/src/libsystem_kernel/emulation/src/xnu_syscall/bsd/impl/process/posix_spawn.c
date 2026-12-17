@@ -163,20 +163,6 @@ struct spawn_port_action
 
 void x86sim_jetsam_spawned(int priority); // x86Sim: process/memorystatus.c
 
-// x86Sim: posix_spawnattr_setdataless_iopolicy_np (simcompat): newer XNU keeps the policy in the attributes; this one's
-// struct has no field for it, so it rides in the unused psa_reserved's upper half (policy + 1; 0 = not set). The child
-// applies it (iopolicysys.c x86sim_dataless_spawned) before it execs.
-#define X86SIM_PSA_DATALESS_SHIFT 32
-int x86sim_spawnattr_set_dataless(void* psattrp, int policy)
-{
-	struct xnu__posix_spawnattr** pa = psattrp;
-	if (pa == NULL || *pa == NULL || policy < 0 || policy > 2)
-		return 22; // EINVAL
-	(*pa)->psa_reserved = ((*pa)->psa_reserved & ~((uint64_t) 0xf << X86SIM_PSA_DATALESS_SHIFT))
-		| ((uint64_t) (policy + 1) << X86SIM_PSA_DATALESS_SHIFT);
-	return 0;
-}
-
 struct spawn_port_actions
 {
 	int pspa_alloc;
@@ -322,8 +308,9 @@ no_fork:
 			if (desc->attrp->psa_jetsam_flags & XNU_POSIX_SPAWN_JETSAM_SET)
 				x86sim_jetsam_spawned(desc->attrp->psa_priority);
 			// x86Sim: posix_spawnattr_setdataless_iopolicy_np's policy (helper/misc/dataless.c)
-			if ((desc->attrp->psa_reserved >> X86SIM_PSA_DATALESS_SHIFT) & 0xf)
-				x86sim_dataless_spawned((int) ((desc->attrp->psa_reserved >> X86SIM_PSA_DATALESS_SHIFT) & 0xf) - 1);
+			if (desc->attr_size >= offsetof(struct xnu__posix_spawnattr, psa_dataless_iopolicy) + sizeof(int) &&
+					(desc->attrp->psa_options & XNU_PSA_OPTION_DATALESS_IOPOLICY))
+				x86sim_dataless_spawned(desc->attrp->psa_dataless_iopolicy);
 			if (desc->attrp->psa_flags & POSIX_SPAWN_RESETIDS)
 			{
 				sys_setgid(sys_getgid());

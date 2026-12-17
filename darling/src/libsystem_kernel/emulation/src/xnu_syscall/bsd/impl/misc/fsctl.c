@@ -67,6 +67,11 @@
  *   they were the expected ones; it succeeds either way. FileProvider's libfssync sets UF_TRACKED with it.
  */
 #define FSIOC_CAS_BSDFLAGS 0xc00c4114ul
+// _IOW('A', 1, uint32_t) of bsd/sys/fsctl.h: write out the buffered data of the volume that holds the object (what
+// sync_volume_np() asks for), with the flags FSCTL_SYNC_FULLSYNC (1) and FSCTL_SYNC_WAIT (2) as its value. Only that
+// volume is synced (syncfs), not every file system of the machine as sync() does; the writes are always waited for,
+// which both values allow (upstream c82ad800)
+#define FSIOC_SYNC_VOLUME 0x80044101ul
 struct fsioc_cas_bsdflags { uint32_t expected_flags, new_flags, actual_flags; };
 #define APFSIOC_GET_PARENT_SYNCROOT 0x40084a4aul   // names ours; 'J' is APFS's ioctl group
 #define APFSIOC_GET_SYNCROOT        0x40044a48ul
@@ -243,6 +248,17 @@ static long fsctl_common(unsigned long cmd, void* data, const char* lpath)
 {
 	switch (cmd & 0xffffffffu)
 	{
+		case FSIOC_SYNC_VOLUME:
+		{
+			if (!data)
+				return -EFAULT;
+			long fd = LINUX_SYSCALL(__NR_openat, -100, lpath, 00 /* O_RDONLY */ | 04000 /* O_NONBLOCK */ | 02000000 /* O_CLOEXEC */, 0);
+			if (fd < 0)
+				return errno_linux_to_bsd(fd);
+			long rv = LINUX_SYSCALL(__NR_syncfs, fd);
+			LINUX_SYSCALL(__NR_close, fd);
+			return rv < 0 ? errno_linux_to_bsd(rv) : 0;
+		}
 		case APFSIOC_MAINTAIN_DIR_STATS:
 			return 0;
 		case APFSIOC_GET_DIR_STATS:

@@ -24,7 +24,8 @@ struct xnu__posix_spawnattr
 	int psa_binprefs[4];
 	int psa_pcontrol;
 	int psa_apptype;
-	// x86Sim (RAM 2): through the jetsam fields, as [xnu]/bsd/sys/spawn_internal.h (process/memorystatus.c)
+	// x86Sim: through the dataless policy, as [xnu]/bsd/sys/spawn_internal.h (the jetsam fields: process/memorystatus.c;
+	// the dataless policy: helper/misc/dataless.c)
 	uint64_t psa_cpumonitor_percent;
 	uint64_t psa_cpumonitor_interval;
 	uint64_t psa_reserved;
@@ -33,9 +34,20 @@ struct xnu__posix_spawnattr
 	int psa_priority;
 	int psa_memlimit_active;
 	int psa_memlimit_inactive;
+	uint64_t psa_qos_clamp;
+	int psa_darwin_role;
+	int psa_thread_limit;
+	uint64_t psa_max_addr;
+	_Bool psa_no_smt;
+	_Bool psa_tecs;
+	int psa_platform;
+	int psa_subcpuprefs[4];
+	uint32_t psa_options;
+	int psa_dataless_iopolicy;
 	/* more fields that we don't support anyway */
 };
 #define XNU_POSIX_SPAWN_JETSAM_SET 0x8000
+#define XNU_PSA_OPTION_DATALESS_IOPOLICY 0x4
 typedef struct xnu__posix_spawnattr* xnu_posix_spawnattr_t;
 
 struct xnu__psfa_action
