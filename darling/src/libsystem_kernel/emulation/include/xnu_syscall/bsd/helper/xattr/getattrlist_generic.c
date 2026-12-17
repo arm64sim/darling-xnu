@@ -12,6 +12,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h> // x86Sim
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/purgeable.h> // x86Sim
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/crtime.h> // x86Sim
+#include <darling/emulation/xnu_syscall/bsd/helper/xattr/xattr_store.h> // x86Sim
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
@@ -176,7 +177,6 @@
 
 // x86Sim: Darwin xattr names live in Linux's "user." namespace (xattr_utils.h)
 #define XATTR_FINDER_INFO "user.com.apple.FinderInfo"
-#define XATTR_RESOURCE_FORK "user.com.apple.ResourceFork"
 
 #define VT_HFS 16
 
@@ -804,12 +804,35 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	if (dir & ATTR_DIR_DATALENGTH)
 		getattr_put_u64(&p, st.st_size);
 
+	// x86Sim: the resource fork is an extended attribute, in the host's attributes or, when they cannot hold it,
+	// in the file's AppleDouble "._" file (helper/xattr/xattr_store.h). The host reports no allocation for it:
+	// its length rounded up to the file's block size stands in (macOS reports whole allocation blocks).
+	uint64_t rsrclen = 0, rsrcalloc = 0;
+	if (file & (ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | ATTR_FILE_RSRCLENGTH | ATTR_FILE_RSRCALLOCSIZE))
+	{
+		struct xattr_target forkt;
+#if HAS_PATH
+		forkt.fd = -1;
+		forkt.dfd = vc.dfd;
+		forkt.path = vc.path;
+		forkt.nofollow = (options & FSOPT_NOFOLLOW) != 0;
+#else
+		forkt.fd = fd;
+		forkt.dfd = LINUX_AT_FDCWD;
+		forkt.path = NULL;
+		forkt.nofollow = 0;
+#endif
+		rsrclen = xattr_store_rsrc_length(&forkt);
+		uint64_t block = st.st_blksize > 0 ? st.st_blksize : 4096;
+		rsrcalloc = (rsrclen + block - 1) / block * block;
+	}
+
 	if (file & ATTR_FILE_LINKCOUNT)
 		getattr_put_u32(&p, st.st_nlink);
 	if (file & ATTR_FILE_TOTALSIZE)
-		getattr_put_u64(&p, st.st_size);
+		getattr_put_u64(&p, st.st_size + rsrclen); // all the forks
 	if (file & ATTR_FILE_ALLOCSIZE)
-		getattr_put_u64(&p, st.st_blocks * 512);
+		getattr_put_u64(&p, st.st_blocks * 512 + rsrcalloc);
 	if (file & ATTR_FILE_IOBLOCKSIZE)
 		getattr_put_u32(&p, st.st_blksize);
 	if (file & ATTR_FILE_CLUMPSIZE)
@@ -827,20 +850,9 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	if (file & ATTR_FILE_DATAALLOCSIZE)
 		getattr_put_u64(&p, st.st_blocks * 512);
 	if (file & ATTR_FILE_RSRCLENGTH)
-	{
-		uint64_t len = 0;
-		if (objfd >= 0)
-		{
-			char procpath[32];
-			__simple_sprintf(procpath, "/proc/self/fd/%d", objfd);
-			rv = LINUX_SYSCALL(__NR_getxattr, procpath, XATTR_RESOURCE_FORK, NULL, 0);
-			if (rv > 0)
-				len = rv;
-		}
-		getattr_put_u64(&p, len);
-	}
+		getattr_put_u64(&p, rsrclen);
 	if (file & ATTR_FILE_RSRCALLOCSIZE)
-		getattr_put_u64(&p, 0);
+		getattr_put_u64(&p, rsrcalloc);
 
 	if (cmnext & ATTR_CMNEXT_RELPATH)
 		getattr_put_ref(&p, "");

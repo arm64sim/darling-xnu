@@ -7,6 +7,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/access.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
@@ -65,8 +66,16 @@
  * - FSIOC_CAS_BSDFLAGS (_IOWR('A', 20, struct fsioc_cas_bsdflags)): compare-and-swap of the chflags flags, kept in an
  *   extended attribute (helper/misc/bsdflags.h). As XNU: the actual flags are returned, and the new ones set only if
  *   they were the expected ones; it succeeds either way. FileProvider's libfssync sets UF_TRACKED with it.
+ * - FSIOC_FD_ONLY_OPEN_ONCE (_IOWR('A', 21, uint32_t)): whether the descriptor's open is the file's only one. XNU
+ *   answers it itself (vfs_syscalls.c): 0, or EBUSY when the vnode has another open; through fsctl() it is always
+ *   EINVAL, since a path has no open of the caller's to be the only one. Here: Linux grants a write lease
+ *   (F_SETLEASE F_WRLCK, released at once) only when no other open file description of the inode exists, in any
+ *   process, read-only or not, which is the same count; a dup() of the descriptor shares its open, as on XNU. Where
+ *   Linux grants no lease at all (a directory, a file of another owner, leases turned off) the answer is EBUSY, the
+ *   one that doesn't claim an exclusivity that wasn't checked. (StackFlip/darling-xnu 6d69c34 found it missing.)
  */
 #define FSIOC_CAS_BSDFLAGS 0xc00c4114ul
+#define FSIOC_FD_ONLY_OPEN_ONCE 0xc0044115ul
 // _IOW('A', 1, uint32_t) of bsd/sys/fsctl.h: write out the buffered data of the volume that holds the object (what
 // sync_volume_np() asks for), with the flags FSCTL_SYNC_FULLSYNC (1) and FSCTL_SYNC_WAIT (2) as its value. Only that
 // volume is synced (syncfs), not every file system of the machine as sync() does; the writes are always waited for,
@@ -390,6 +399,8 @@ static long fsctl_common(unsigned long cmd, void* data, const char* lpath)
 
 long sys_fsctl(const char* path, unsigned long cmd, void* data, unsigned int options)
 {
+	if ((cmd & 0xffffffffu) == FSIOC_FD_ONLY_OPEN_ONCE)
+		return -EINVAL;   // as XNU, before the path is looked up
 	long rv = sys_access(path, 0 /* F_OK */);
 	if (rv < 0)
 		return rv;
@@ -416,6 +427,13 @@ long sys_ffsctl(int fd, unsigned long cmd, void* data, unsigned int options)
 	long rv = sys_fstat64(fd, (struct stat64*) st);
 	if (rv < 0)
 		return rv;
+	if ((cmd & 0xffffffffu) == FSIOC_FD_ONLY_OPEN_ONCE)
+	{
+		if (LINUX_SYSCALL(__NR_fcntl, fd, 1024 /* F_SETLEASE */, LINUX_F_WRLCK) < 0)
+			return -EBUSY;
+		LINUX_SYSCALL(__NR_fcntl, fd, 1024 /* F_SETLEASE */, LINUX_F_UNLCK);
+		return 0;
+	}
 	char buf[32];
 	return fsctl_common(cmd, data, darling_bsdflags_fd_path(fd, buf));
 }
