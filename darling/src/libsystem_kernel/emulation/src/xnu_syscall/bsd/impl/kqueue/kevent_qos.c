@@ -582,86 +582,120 @@ static void wq_batch_returned(struct wq_kevent_data* data)
 // since they were copied out are dropped, as XNU's delete drops a pending activation (see wq_knote_hold). A batch may
 // end up empty; libdispatch takes that as one "cancelled before point of no return" (_dispatch_kevent_worker_thread).
 /*
- * x86Sim: the message of an event that ends a deleted mach port knote (flagged EV_DELETE: the end of a deferred
- * delete, see wq_knote_hold) is in that knote's receive buffer, which libkqueue frees once its next kevent call waits,
- * before a workqueue thread got to read it: a SIGSEGV in _dispatch_kevent_mach_msg_recv (assistant_cdmd,
- * siriinferenced, about one boot in three). XNU receives it on the thread's own stack. The manager copies it
- * (wq_late_msg_copy); the copy belongs to the batch the event is handed in (wq_kevent_handoff) and is freed as the
- * thread returns that batch (wq_kevent_returned), or as the event is dropped before (wq_late_msg_drop).
+ * x86Sim: a mach port event's message (ext[1] bytes at ext[0], then ext[3] bytes of auxiliary data, as XNU's
+ * filt_machportprocess fills them) is in its knote's receive buffer: libkqueue receives there when the caller gives no
+ * data area, and this workqueue gives none. It stays there only until the knote receives its next message, and the
+ * thread the event is handed to reads it later. The next message could replace it meanwhile: libdispatch then took the
+ * voucher out of one message's header and copied the next message's header, voucher included, into its
+ * dispatch_mach_msg; destroying that released the voucher a second time, and metalhostd's next send with it trapped
+ * ("Voucher port corruption", x86sim#765). The last event of a deleted knote had the same problem, its buffer freed
+ * meanwhile (a SIGSEGV in _dispatch_kevent_mach_msg_recv: assistant_cdmd, siriinferenced). XNU receives into the
+ * servicing thread's own data area. So the manager copies every message an event carries (wq_msg_copy); the copy
+ * belongs to the batch the event is handed in (wq_kevent_handoff, or sys_kevent_id when a workloop's servicer takes
+ * queued events) and is freed as the thread returns that batch (wq_kevent_returned), or as the event is dropped before
+ * (wq_msg_drop).
  */
-#define WQ_LATE_MSGS 64
-struct wq_late_msg
+struct wq_msg
 {
 	void* buf;
 	const struct wq_kevent_data* owner;
 };
-static struct wq_late_msg wq_late_msgs[WQ_LATE_MSGS];
-static libsimple_lock_t wq_late_lock = LIBSIMPLE_LOCK_INITIALIZER;
+static struct wq_msg* wq_msgs;
+static int wq_msgs_cap;
+static libsimple_lock_t wq_msgs_lock = LIBSIMPLE_LOCK_INITIALIZER;
 
 void* __darling_kqueue_malloc(size_t size);
+void* __darling_kqueue_realloc(void* ptr, size_t size);
 void __darling_kqueue_free(void* ptr);
 
-static bool wq_late_msg_is(const struct kevent_qos_s* ev)
+static bool wq_msg_is(const struct kevent_qos_s* ev)
 {
-	return ev->filter == EVFILT_MACHPORT && (ev->flags & EV_DELETE) && ev->fflags == 0 /* MACH_MSG_SUCCESS */
-		&& ev->ext[0] != 0 && ev->ext[1] != 0;
+	return ev->filter == EVFILT_MACHPORT && ev->fflags == 0 /* MACH_MSG_SUCCESS */ && ev->ext[0] != 0 && ev->ext[1] != 0;
 }
 
-// The manager, before its next kevent call: the message (ext[1] bytes at ext[0], as XNU's filt_machportprocess
-// fills them) goes to a copy of its own
-static void wq_late_msg_copy(struct kevent_qos_s* ev)
+// The manager, before its next kevent call: the message goes to a copy of its own
+static void wq_msg_copy(struct kevent_qos_s* ev)
 {
+	size_t size;
 	void* buf;
 	int i;
 
-	if (!wq_late_msg_is(ev))
+	if (!wq_msg_is(ev))
 		return;
-	buf = __darling_kqueue_malloc(ev->ext[1]);
+	size = (size_t) (uint32_t) ev->ext[1] + (uint32_t) ev->ext[3];
+	buf = __darling_kqueue_malloc(size);
 	if (buf == NULL)
 		return;
-	libsimple_lock_lock(&wq_late_lock);
-	for (i = 0; i < WQ_LATE_MSGS && wq_late_msgs[i].buf != NULL; i++);
-	if (i < WQ_LATE_MSGS)
-		wq_late_msgs[i] = (struct wq_late_msg) { .buf = buf };
-	libsimple_lock_unlock(&wq_late_lock);
-	if (i == WQ_LATE_MSGS)
+	libsimple_lock_lock(&wq_msgs_lock);
+	for (i = 0; i < wq_msgs_cap && wq_msgs[i].buf != NULL; i++);
+	if (i == wq_msgs_cap)
 	{
-		__simple_printf("kevent workq: too many late mach messages\n");
+		int cap = wq_msgs_cap ? wq_msgs_cap * 2 : 64;
+		struct wq_msg* grown = __darling_kqueue_realloc(wq_msgs, cap * sizeof(*grown));
+		if (grown != NULL)
+		{
+			memset(&grown[wq_msgs_cap], 0, (cap - wq_msgs_cap) * sizeof(*grown));
+			wq_msgs = grown;
+			wq_msgs_cap = cap;
+		}
+	}
+	if (i < wq_msgs_cap)
+		wq_msgs[i] = (struct wq_msg) { .buf = buf };
+	libsimple_lock_unlock(&wq_msgs_lock);
+	if (i == wq_msgs_cap)
+	{
+		__simple_printf("kevent workq: no memory to copy a mach message\n");
 		__darling_kqueue_free(buf);
 		return;
 	}
-	memcpy(buf, (const void*) (uintptr_t) ev->ext[0], ev->ext[1]);
+	memcpy(buf, (const void*) (uintptr_t) ev->ext[0], size);
 	ev->ext[0] = (uint64_t) (uintptr_t) buf;
 }
 
 // The copy of an event that no thread will be handed
-static void wq_late_msg_drop(const struct kevent_qos_s* ev)
+static void wq_msg_drop(const struct kevent_qos_s* ev)
 {
 	void* buf = NULL;
 	int i;
 
-	if (!wq_late_msg_is(ev))
+	if (!wq_msg_is(ev))
 		return;
-	libsimple_lock_lock(&wq_late_lock);
-	for (i = 0; i < WQ_LATE_MSGS; i++)
+	libsimple_lock_lock(&wq_msgs_lock);
+	for (i = 0; i < wq_msgs_cap; i++)
 	{
-		if (wq_late_msgs[i].buf == (void*) (uintptr_t) ev->ext[0] && wq_late_msgs[i].owner == NULL)
+		if (wq_msgs[i].buf == (void*) (uintptr_t) ev->ext[0] && wq_msgs[i].owner == NULL)
 		{
-			buf = wq_late_msgs[i].buf;
-			wq_late_msgs[i].buf = NULL;
+			buf = wq_msgs[i].buf;
+			wq_msgs[i].buf = NULL;
 			break;
 		}
 	}
-	libsimple_lock_unlock(&wq_late_lock);
+	libsimple_lock_unlock(&wq_msgs_lock);
 	__darling_kqueue_free(buf);
 }
 
+// The copies of the messages of events handed to the thread of `owner` are its until it returns that batch
+static void wq_msgs_hand(const struct kevent_qos_s* events, int n, const struct wq_kevent_data* owner)
+{
+	int i, m;
+
+	libsimple_lock_lock(&wq_msgs_lock);
+	for (i = 0; i < n; i++)
+	{
+		if (!wq_msg_is(&events[i]))
+			continue;
+		for (m = 0; m < wq_msgs_cap; m++)
+			if (wq_msgs[m].buf == (void*) (uintptr_t) events[i].ext[0] && wq_msgs[m].owner == NULL)
+				wq_msgs[m].owner = owner;
+	}
+	libsimple_lock_unlock(&wq_msgs_lock);
+}
+
 // As a thread returns a batch: the registrations whose ending event it was handed go (wq_knote_ack_handed_locked),
-// and the copies of late messages handed in it are freed
+// and the copies of the messages handed in it are freed
 void wq_kevent_returned(struct wq_kevent_data* data)
 {
-	void* bufs[WQ_LATE_MSGS];
-	int i, n = 0;
+	int i;
 
 	libsimple_lock_lock(&wq_qos_lock);
 	for (i = 0; i < WQ_QOS_TABLE_SIZE && wq_acks_inflight > 0; i++)
@@ -675,18 +709,16 @@ void wq_kevent_returned(struct wq_kevent_data* data)
 	}
 	libsimple_lock_unlock(&wq_qos_lock);
 
-	libsimple_lock_lock(&wq_late_lock);
-	for (i = 0; i < WQ_LATE_MSGS; i++)
+	libsimple_lock_lock(&wq_msgs_lock);
+	for (i = 0; i < wq_msgs_cap; i++)
 	{
-		if (wq_late_msgs[i].buf != NULL && wq_late_msgs[i].owner == data)
+		if (wq_msgs[i].buf != NULL && wq_msgs[i].owner == data)
 		{
-			bufs[n++] = wq_late_msgs[i].buf;
-			wq_late_msgs[i] = (struct wq_late_msg) {};
+			__darling_kqueue_free(wq_msgs[i].buf);
+			wq_msgs[i] = (struct wq_msg) {};
 		}
 	}
-	libsimple_lock_unlock(&wq_late_lock);
-	for (i = 0; i < n; i++)
-		__darling_kqueue_free(bufs[i]);
+	libsimple_lock_unlock(&wq_msgs_lock);
 }
 
 void wq_kevent_handoff(struct wq_kevent_data* data)
@@ -703,7 +735,7 @@ void wq_kevent_handoff(struct wq_kevent_data* data)
 			if (!wq_knote_release_locked(&slot->events[i], slot->gens[i]))
 			{
 				wq_dbg_line("handoff-drop", (long) slot->events[i].ident, slot->events[i].filter, slot->gens[i]);
-				wq_late_msg_drop(&slot->events[i]);
+				wq_msg_drop(&slot->events[i]);
 				continue;
 			}
 			wq_knote_ack_handed_locked(&slot->events[i], data);
@@ -723,17 +755,7 @@ void wq_kevent_handoff(struct wq_kevent_data* data)
 		libsimple_lock_unlock(&wq_qos_lock);
 	}
 
-	// the late messages in the batch are the thread's until it returns it (wq_kevent_returned)
-	libsimple_lock_lock(&wq_late_lock);
-	for (i = 0; i < data->nevents; i++)
-	{
-		if (!wq_late_msg_is(&data->events[i]))
-			continue;
-		for (m = 0; m < WQ_LATE_MSGS; m++)
-			if (wq_late_msgs[m].buf == (void*) (uintptr_t) data->events[i].ext[0] && wq_late_msgs[m].owner == NULL)
-				wq_late_msgs[m].owner = data;
-	}
-	libsimple_lock_unlock(&wq_late_lock);
+	wq_msgs_hand(data->events, data->nevents, data);
 }
 
 // Hand one batch to a workqueue thread; its changes are applied when it returns
@@ -763,7 +785,7 @@ static void wq_deliver(struct kevent_qos_s* events, const uint32_t* gens, int n,
 		// x86Sim: deleted meanwhile (see wq_knote_live_locked); still held until the handoff (wq_kevent_handoff)
 		if (!wq_knote_live_locked(&events[i]))
 		{
-			wq_late_msg_drop(&events[i]);
+			wq_msg_drop(&events[i]);
 			continue;
 		}
 		slot->gens[m] = gens[i];
@@ -873,7 +895,7 @@ static void* wq_kevent_manager(void* unused)
 				wq_dbg_event(&ev64[i], false, 0, 0);
 				continue;
 			}
-			wq_late_msg_copy(&ev);
+			wq_msg_copy(&ev);
 			ev.qos = wq_qos_lookup(&ev, &workloop);
 			wq_dbg_event(&ev64[i], true, ev.qos, workloop);
 			if (workloop != 0)
@@ -1050,7 +1072,6 @@ extern long sys_getpid(void);
 
 static void wl_returned(struct wq_kevent_data* data);
 
-void* __darling_kqueue_realloc(void* ptr, size_t size);
 
 // x86Sim (#724): room for `n` more queued events on the workloop (its pending array grown as needed); false only
 // when that memory can't be had. Called with wl_lock held (the kqueue allocator takes only its own lock).
@@ -1188,7 +1209,7 @@ static void wl_purge_locked(struct workloop* wl, const struct kevent_qos_s* ch)
 	{
 		if (wl_event_of(&wl->pending[i], ch))
 		{
-			wq_late_msg_drop(&wl->pending[i]);
+			wq_msg_drop(&wl->pending[i]);
 			continue;
 		}
 		wl->pending[n++] = wl->pending[i];
@@ -1284,7 +1305,7 @@ static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 	if (!wq_knote_live(ev))
 	{
 		libsimple_lock_unlock(&wl_lock);
-		wq_late_msg_drop(ev);
+		wq_msg_drop(ev);
 		return;
 	}
 	wl = wl_get_locked(id);
@@ -1305,12 +1326,12 @@ static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 		else
 		{
 			WLLOG("workloop 0x%llx: no memory to queue an event (%d queued)\n", (unsigned long long) id, wl->npending);
-			wq_late_msg_drop(ev);
+			wq_msg_drop(ev);
 		}
 		request = wl_bind_locked(wl);
 	}
 	else
-		wq_late_msg_drop(ev);
+		wq_msg_drop(ev);
 	libsimple_lock_unlock(&wl_lock);
 
 	if (request)
@@ -1570,6 +1591,8 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 		{
 			int n = wl->npending < nevents - nout ? wl->npending : nevents - nout;
 			memmove(&eventlist[nout], wl->pending, n * sizeof(struct kevent_qos_s));
+			// x86Sim: their messages are the servicer's until it returns its batch, as its bound ones (wq_msg_copy)
+			wq_msgs_hand(&eventlist[nout], n, &wl->data);
 			memmove(wl->pending, &wl->pending[n], (wl->npending - n) * sizeof(struct kevent_qos_s));
 			wl->npending -= n;
 			nout += n;
