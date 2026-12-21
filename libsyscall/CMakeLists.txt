@@ -114,6 +114,15 @@ foreach(MIG_FILENAME IN LISTS LIBSYSCALL_MIGS)
 	)
 endforeach()
 
+# task_suspend and task_suspend2 are wrapped in mach/task.c (the own task through another name than mach_task_self_):
+# the stubs MIG generates for them are __mig_task_suspend and __mig_task_suspend2
+set_source_files_properties(
+	"${CMAKE_CURRENT_BINARY_DIR}/mach/task-i386-User.c"
+	"${CMAKE_CURRENT_BINARY_DIR}/mach/task-x86_64-User.c"
+	"${CMAKE_CURRENT_BINARY_DIR}/mach/task-ppc-User.c"
+	PROPERTIES COMPILE_DEFINITIONS "task_suspend=__mig_task_suspend;task_suspend2=__mig_task_suspend2"
+)
+
 # mach/exc also needs the server component
 list(APPEND syscall_mig_sources_32 "${CMAKE_CURRENT_BINARY_DIR}/mach/exc-i386-Server.c")
 list(APPEND syscall_mig_sources_64 "${CMAKE_CURRENT_BINARY_DIR}/mach/exc-x86_64-Server.c")
