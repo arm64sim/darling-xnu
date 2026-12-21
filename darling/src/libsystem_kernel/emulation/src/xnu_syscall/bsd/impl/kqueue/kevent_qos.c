@@ -979,7 +979,11 @@ extern void __simple_fprintf(int fd, const char* format, ...);
  * A servicer that calls kevent_id with an event list receives queued events.
  */
 #define WL_MAX 256
+// the events a servicer is handed at most in one batch (after the thread request)
 #define WL_EVENTS 64
+// queued events of one workloop past which this is logged (once): with one event per knote (wl_merge_locked), only a
+// workloop with that many knotes firing while its servicer is busy gets there
+#define WL_PENDING_WARN 1024
 #define WL_WAITERS 64
 
 struct wl_batch
@@ -1003,8 +1007,18 @@ struct workloop
 	// cleared by NOTE_WL_END_OWNERSHIP from that thread. No servicer runs while set.
 	uint32_t owner;
 	struct kevent_qos_s request;
+	// x86Sim (#724): the events queued for the next servicer, as many as come. This was a fixed array of WL_EVENTS
+	// and the manager dropped every event past it: a burst of process exits (jetsam SIGKILLing ~40 idle daemons in
+	// one sweep, two EVFILT_PROC knotes on each) overflowed launchd_sim's workloop while it was being serviced, the
+	// NOTE_EXITs past 64 were lost, and the daemons whose exits launchd_sim never saw stayed zombies it still called
+	// running, whose Mach services hung their clients' sync XPC. XNU queues a knote's activation on the knote itself,
+	// with no limit. The array grows (wl_pending_room_locked); a batch still takes at most WL_EVENTS (wl_bind_locked)
+	// and the rest waits for the next one.
 	int npending;
-	struct kevent_qos_s pending[WL_EVENTS];
+	int pending_cap;
+	struct kevent_qos_s* pending;
+	// the queue passed WL_PENDING_WARN once (logged once per workloop)
+	bool pending_warned;
 	struct wq_kevent_data data;
 	struct wl_batch batch;
 };
@@ -1035,6 +1049,29 @@ extern long sys_getpid(void);
 	} while (0)
 
 static void wl_returned(struct wq_kevent_data* data);
+
+void* __darling_kqueue_realloc(void* ptr, size_t size);
+
+// x86Sim (#724): room for `n` more queued events on the workloop (its pending array grown as needed); false only
+// when that memory can't be had. Called with wl_lock held (the kqueue allocator takes only its own lock).
+static bool wl_pending_room_locked(struct workloop* wl, int n)
+{
+	int cap = wl->pending_cap;
+	struct kevent_qos_s* grown;
+
+	if (wl->npending + n <= cap)
+		return true;
+	if (cap == 0)
+		cap = WL_EVENTS;
+	while (cap < wl->npending + n)
+		cap *= 2;
+	grown = __darling_kqueue_realloc(wl->pending, cap * sizeof(struct kevent_qos_s));
+	if (grown == NULL)
+		return false;
+	wl->pending = grown;
+	wl->pending_cap = cap;
+	return true;
+}
 
 // mach_port_name_t of a thread as libdispatch stores it in dq_state, low 2 bits masked
 static uint32_t wl_port_mask(uint64_t name)
@@ -1085,6 +1122,7 @@ static struct workloop* wl_get_locked(uint64_t id)
 	free_slot->request_active = false;
 	free_slot->owner = 0;
 	free_slot->npending = 0;
+	free_slot->pending_warned = false;
 	return free_slot;
 }
 
@@ -1107,9 +1145,12 @@ static bool wl_bind_locked(struct workloop* wl)
 		ev->flags &= ~(EV_ADD | EV_DELETE | EV_ERROR | EV_RECEIPT);
 		ev->data = 0;
 	}
-	memmove(&wl->batch.events[n], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
-	n += wl->npending;
-	wl->npending = 0;
+	// x86Sim (#724): a batch holds WL_EVENTS; the rest stays queued for the next one (bound when this servicer returns)
+	int take = wl->npending < WL_EVENTS ? wl->npending : WL_EVENTS;
+	memmove(&wl->batch.events[n], wl->pending, take * sizeof(struct kevent_qos_s));
+	memmove(wl->pending, &wl->pending[take], (wl->npending - take) * sizeof(struct kevent_qos_s));
+	n += take;
+	wl->npending -= take;
 
 	wl->batch.id = wl->id;
 	wl->data = (struct wq_kevent_data) {
@@ -1177,6 +1218,59 @@ static bool wl_has_pending(uint64_t id, const struct kevent_qos_s* ch)
 	return found;
 }
 
+// x86Sim (#724): XNU keeps one activation per knote. A knote that fires again before its queued event reached a
+// servicer updates that event (its filter's f_event: EV_CLEAR filters accumulate fflags, a timer or signal counts the
+// firings, a user event or a fd reports its latest state), so a workloop's queue never holds more events than it has
+// knotes. Here each firing the manager copied out was queued again: a knote that keeps firing (a repeating timer, an
+// EV_CLEAR user or proc event) while the servicer is held (owned through dispatch_sync, say) grew the queue without
+// bound, and the servicer then got N copies of it. A firing is merged into the queued event of its knote (ident,
+// filter, udata: two EV_UDATA_SPECIFIC knotes on one process, as launchd_sim has, stay apart). Not a mach port's: each
+// of those events carries its own message. Not into a queued EV_ONESHOT event either: that one ends its registration,
+// so a later firing is a new registration's. Called with wl_lock held; false when the event is to be queued.
+static bool wl_merge_locked(struct workloop* wl, const struct kevent_qos_s* ev)
+{
+	int i;
+
+	if (ev->filter == EVFILT_MACHPORT || (ev->flags & (EV_ERROR | EV_DELETE)))
+		return false;
+	for (i = 0; i < wl->npending; i++)
+	{
+		struct kevent_qos_s* queued = &wl->pending[i];
+		if (queued->ident != ev->ident || queued->filter != ev->filter || queued->udata != ev->udata
+				|| (queued->flags & (EV_ERROR | EV_DELETE | EV_ONESHOT)))
+			continue;
+		queued->flags |= ev->flags;
+		switch (ev->filter)
+		{
+			case EVFILT_TIMER:
+			case EVFILT_SIGNAL:
+				// expirations / deliveries since the last event
+				queued->data += ev->data;
+				queued->fflags |= ev->fflags;
+				break;
+			case EVFILT_USER:
+				// the knote's current fflags and data
+				queued->fflags = ev->fflags;
+				queued->data = ev->data;
+				break;
+			case EVFILT_PROC:
+				// the events so far; data is the exit status once NOTE_EXIT is among them
+				queued->fflags |= ev->fflags;
+				if (ev->fflags & NOTE_EXIT)
+					queued->data = ev->data;
+				break;
+			default:
+				// fds, vnodes, ...: what happened so far and the latest state
+				queued->fflags |= ev->fflags;
+				queued->data = ev->data;
+				break;
+		}
+		memcpy(queued->ext, ev->ext, sizeof(queued->ext));
+		return true;
+	}
+	return false;
+}
+
 static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 {
 	struct workloop* wl;
@@ -1196,11 +1290,21 @@ static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 	wl = wl_get_locked(id);
 	if (wl != NULL)
 	{
-		if (wl->npending < WL_EVENTS)
+		if (wl_merge_locked(wl, ev))
+			;
+		else if (wl_pending_room_locked(wl, 1))
+		{
 			wl->pending[wl->npending++] = *ev;
+			if (wl->npending >= WL_PENDING_WARN && !wl->pending_warned)
+			{
+				wl->pending_warned = true;
+				WLLOG("workloop 0x%llx: %d events queued (servicing %d, owner 0x%x)\n", (unsigned long long) id,
+					wl->npending, wl->servicing, wl->owner);
+			}
+		}
 		else
 		{
-			WLLOG("workloop 0x%llx: event queue full\n", (unsigned long long) id);
+			WLLOG("workloop 0x%llx: no memory to queue an event (%d queued)\n", (unsigned long long) id, wl->npending);
 			wq_late_msg_drop(ev);
 		}
 		request = wl_bind_locked(wl);
@@ -1237,8 +1341,13 @@ static void wl_returned(struct wq_kevent_data* data)
 		wl->owner = 0;
 	if (nerr > 0)
 	{
-		if (nerr > WL_EVENTS - wl->npending)
-			nerr = WL_EVENTS - wl->npending;
+		if (!wl_pending_room_locked(wl, nerr))
+		{
+			int room = wl->pending_cap - wl->npending;
+			WLLOG("workloop 0x%llx: no memory to queue the errors of returned changes: %d of %d dropped\n",
+				(unsigned long long) wl->id, nerr - room, nerr);
+			nerr = room;
+		}
 		memmove(&wl->pending[nerr], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
 		memmove(wl->pending, errors, nerr * sizeof(struct kevent_qos_s));
 		wl->npending += nerr;

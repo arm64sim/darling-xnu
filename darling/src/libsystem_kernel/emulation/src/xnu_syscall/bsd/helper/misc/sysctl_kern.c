@@ -25,6 +25,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/platform_identity.h>
 #include "proc_boottime.h"
+#include <darlingserver/rpc.h>
 
 #include <darling-config.h>
 
@@ -484,14 +485,16 @@ sysctl_handler(handle_usrstack64)
 // 27.0 (sdkcov P9): the 27.2 simulator runtimes' reference host (Xcode 27.2's Mac) runs macOS 27.0 (build 26A428,
 // kern.osversion above).
 #define X86SIM_SIM_HOST_OSPRODUCTVERSION "27.0"
-uint32_t _proc_platform(int32_t pid);
 extern long sys_getpid(void);
 static int x86sim_simulator_process(void) {
 	static int simulator = -1;
 	if (simulator < 0) {
 		// x86Sim Platforms 1: tvOS and watchOS simulator processes too (PLATFORM_TVOSSIMULATOR 8, WATCHOSSIMULATOR 9);
-		// Platforms 2: visionOS (PLATFORM_VISIONOSSIMULATOR 12)
-		uint32_t p = _proc_platform(sys_getpid());
+		// Platforms 2: visionOS (PLATFORM_VISIONOSSIMULATOR 12). The platform mldr recorded for this process's main
+		// executable (the arm64 program under arm64host), as proc_pidinfo's PROC_PIDPLATFORMINFO answers it.
+		uint32_t p = 0;
+		if (dserver_rpc_get_executable_platform(sys_getpid(), &p) < 0)
+			p = 0;
 		simulator = p == 7 /* PLATFORM_IOSSIMULATOR */ || p == 8 || p == 9 || p == 12;
 	}
 	return simulator;
