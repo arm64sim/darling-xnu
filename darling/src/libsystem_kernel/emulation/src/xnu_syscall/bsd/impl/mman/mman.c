@@ -7,9 +7,11 @@
 #include <mach/vm_page_size.h>
 #include <darling/emulation/conversion/mman/duct_mman.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darlingserver/rpc.h>
 
 /* maximum protection, as XNU keeps it per map entry.
  *
@@ -457,13 +459,47 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
 {
 	int linux_prot;
 	int linux_flags = 0;
+	int shared_anonymous_fd = -1;
+	unsigned long shared_anonymous_size = 0;
 	void* ret;
 
 	linux_prot = prot_bsd_to_linux(prot);
 
+	if ((flags & (MAP_ANON | MAP_SHARED)) == (MAP_ANON | MAP_SHARED)) {
+		unsigned long page_mask = dc_page_size() - 1;
+		long truncated;
+
+		if (len > ~0ul - page_mask)
+			return (void*)(long)-EINVAL;
+		shared_anonymous_size = (len + page_mask) & ~page_mask;
+
+		// x86Sim: sealable, so that darlingserver can seal it as its own memfds (mtlvk imports such memory through
+		// udmabuf, which takes only a memfd sealed against shrinking)
+		shared_anonymous_fd = LINUX_SYSCALL(__NR_memfd_create,
+			"darling-shared-anonymous", LINUX_MFD_CLOEXEC | LINUX_MFD_ALLOW_SEALING);
+		if (shared_anonymous_fd < 0) {
+			return (void*)(long)errno_linux_to_bsd(shared_anonymous_fd);
+		}
+#ifdef __NR_ftruncate64
+		truncated = LINUX_SYSCALL(__NR_ftruncate64, shared_anonymous_fd,
+			LL_ARG(shared_anonymous_size));
+#else
+		truncated = LINUX_SYSCALL(__NR_ftruncate, shared_anonymous_fd,
+			LL_ARG(shared_anonymous_size));
+#endif
+		if (truncated < 0) {
+			LINUX_SYSCALL(__NR_close, shared_anonymous_fd);
+			return (void*)(long)errno_linux_to_bsd(truncated);
+		}
+		fd = shared_anonymous_fd;
+		// MAP_ANON ignores the caller's file offset. The memfd used to implement
+		// it must therefore always be mapped from its beginning.
+		pos = 0;
+	}
+
 	// if (flags & MAP_32BIT)
 	// 	linux_flags |= LINUX_MAP_32BIT;
-	if (flags & MAP_ANON)
+	if ((flags & MAP_ANON) && shared_anonymous_fd < 0)
 		linux_flags |= LINUX_MAP_ANONYMOUS;
 	if (flags & MAP_FIXED)
 		linux_flags |= LINUX_MAP_FIXED;
@@ -501,10 +537,25 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
 	ret = (void*)__darling_mmap_place_low((long)ret, len, linux_prot, linux_flags, fd, pos);
 #endif
 
-	if ((unsigned long)ret > (unsigned long) -4096)
+	if ((unsigned long)ret > (unsigned long) -4096) {
+		if (shared_anonymous_fd >= 0)
+			LINUX_SYSCALL(__NR_close, shared_anonymous_fd);
 		ret = (void*)(long) errno_linux_to_bsd((int) ret);
-	else
+	} else if (shared_anonymous_fd >= 0) {
+		// (x86Sim: a registration replaces the ones it overlaps; nothing is unregistered on munmap or MAP_FIXED, as
+		// darlingserver checks for stale ranges when it shares one and prunes them in the background)
+		int registered = dserver_rpc_register_shared_memory(shared_anonymous_fd,
+			(uint64_t)(uintptr_t)ret, shared_anonymous_size);
+		LINUX_SYSCALL(__NR_close, shared_anonymous_fd);
+		if (registered < 0) {
+			LINUX_SYSCALL(__NR_munmap, ret, len);
+			ret = (void*)(long)errno_linux_to_bsd(registered);
+		} else {
+			__darling_maxprot_forget((unsigned long) ret, len);
+		}
+	} else {
 		__darling_maxprot_forget((unsigned long) ret, len); /* a new mapping has the full maximum */
+	}
 
 	return ret;
 }
@@ -542,16 +593,28 @@ long sys_mprotect(void* addr, unsigned long len, int prot)
 
 long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
 {
+	unsigned long start = (unsigned long) addr;
+	unsigned long end = start + len;
 	int ret;
 
-	// x86Sim: XNU's mincore truncates addr to a page boundary (and rounds the end up);
-	// Linux fails an unaligned addr with EINVAL. Apple's sqlite fts3_tokenizer() checks
-	// every tokenizer method pointer with mincore(ptr, 8) and traps (ud2) on failure.
+	// QUIRK: any address is accepted. The result covers the pages from the
+	// one holding addr to the one holding the last byte of the range, one vec
+	// entry per page, and a zero length succeeds without writing to vec;
+	// Linux fails an address that is not page aligned with EINVAL. The man
+	// page does not say either way. Evidence: black-box observation on
+	// macOS 26.7.3, x86_64 and arm64 (tier 2).
+	// Test: tests/src/mincore_unaligned.c (darling repository)
 	// arm64sim: Linux's page, as the commpage gives it (16K on Asahi): one byte per page of vec, as XNU.
-	unsigned long page = dc_page_size();
-	unsigned long start = (unsigned long) addr & ~(page - 1);
-	len += (unsigned long) addr - start;
-	ret = LINUX_SYSCALL3(__NR_mincore, start, len, vec);
+	if (len == 0)
+		return 0;
+	if (end > start)
+	{
+		unsigned long page = dc_page_size();
+		addr = (void*) (start & ~(page - 1));
+		len = end - (unsigned long) addr;
+	}
+
+	ret = LINUX_SYSCALL3(__NR_mincore, addr, len, vec);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 

@@ -14,6 +14,12 @@ int _dserver_rpc_kqchan_proc_open_4libkqueue(int32_t pid, uint32_t flags, int* o
 VISIBLE
 int _dup_4libkqueue(int fd);
 
+// x86Sim: darling_internal_fd() (common/internal_fd.h) for libkqueue's descriptors. libkqueue's objects are also
+// linked into libkqueue_sim.dylib, which a foreign libSystem's (the iOS simulator's) processes load and which reaches
+// libsystem_kernel only through its exports.
+VISIBLE
+int _internal_fd_4libkqueue(int fd);
+
 // x86Sim: from willi/darling-xnu#8 (EVFILT_SOCK)
 // EVFILT_SOCK (libkqueue's src/linux/socket.c) and the socket filters' error reports: a socket as XNU's
 // filt_sockev_common sees it, derived from the Linux socket (sostate.h).

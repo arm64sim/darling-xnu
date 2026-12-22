@@ -10,6 +10,7 @@
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/common/internal_fd.h>
 
 int _dserver_rpc_kqchan_mach_port_open_4libkqueue(uint32_t port_name, void* receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, int* out_socket) {
 	return dserver_rpc_kqchan_mach_port_open(port_name, receive_buffer, receive_buffer_size, saved_filter_flags, out_socket);
@@ -29,6 +30,10 @@ int _dup_4libkqueue(int fd) {
 		ret = errno_linux_to_bsd(ret);
 
 	return ret;
+};
+
+int _internal_fd_4libkqueue(int fd) {
+	return darling_internal_fd(fd);
 };
 
 // x86Sim: from willi/darling-xnu#8: EVFILT_SOCK's view of a socket (sostate.h)

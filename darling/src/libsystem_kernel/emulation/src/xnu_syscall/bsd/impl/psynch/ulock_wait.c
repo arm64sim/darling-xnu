@@ -189,7 +189,9 @@ static long ulock_wait_ns(uint32_t operation, void* addr, uint64_t value, uint64
 		// (upstream Darling) operations on memory shared between processes must use the shared futex key
 		uint32_t futex_flags = xnu_ulock_op_is_shared(op) ? 0 : FUTEX_PRIVATE_FLAG;
 		bool cancel_point = (operation & XNU_ULF_WAIT_CANCEL_POINT) != 0;
-		bool counted = ulock_waiter_add(addr);
+		// (upstream Darling) waiters in other processes can't be counted here: a wait on shared memory reports that
+		// there may be others (below), the safe answer for a lock's waiters flag
+		bool counted = !xnu_ulock_op_is_shared(op) && ulock_waiter_add(addr);
 
 		ret = -LINUX_ENOSYS;
 		if (xnu_ulock_op_is_64bit(op))
@@ -214,7 +216,8 @@ static long ulock_wait_ns(uint32_t operation, void* addr, uint64_t value, uint64
 		uint32_t left = counted ? ulock_waiter_remove(addr) : 0;
 
 		// as XNU does, a wait that ended (or found the value changed: EAGAIN) returns how many other threads still
-		// wait. With the table full, say there are some: userspace then takes the slow path, always safe for a lock.
+		// wait. With the table full (or shared memory), say there are some: userspace then takes the slow path,
+		// always safe for a lock.
 		if (ret >= 0 || ret == -LINUX_EAGAIN)
 			ret = counted ? (int) left : 1;
 	}

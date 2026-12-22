@@ -8,6 +8,7 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/crtime.h> // x86Sim
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
 
 extern char *strcpy(char *dest, const char *src);
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
@@ -25,17 +26,18 @@ extern int do_linux_fchmodat(int fd, const char* path, int mode, int flag);
 #define ATTR_CMN_GRPID 0x10000
 #define ATTR_CMN_ACCESSMASK 0x20000
 #define ATTR_CMN_FLAGS 0x40000
-#define ATTR_CMN_DATA_PROTECT_FLAGS 0x40000000
 #define ATTR_CMN_EXTENDED_SECURITY 0x400000
 #define ATTR_CMN_UUID 0x800000
 #define ATTR_CMN_GRPUUID 0x1000000
+#define ATTR_CMN_DATA_PROTECT_FLAGS 0x40000000
 
 // x86Sim: accept (and ignore, Linux cannot set them) creation and change times, which the
 // code below already skips over. Foundation sets NSURLCreationDateKey on the new file when
 // atomically replacing one; EINVAL made e.g. every lsd database save fail.
 // x86Sim: also the Finder info (stored as the com.apple.FinderInfo xattr, as HFS+/APFS expose it; FSNode's
 // setFinderInfo: failed with EINVAL, so PosterBoard could not create its poster "scratch" directories and drew no
-// wallpaper), and backup time, owner/group, BSD flags and data protection class (accepted, ignored)
+// wallpaper), the BSD flags (kept as chflags(2) keeps them, see bsdflags.h), and backup time, owner/group and data
+// protection class (accepted, ignored)
 // x86Sim: and the ACL and owner/group UUIDs (accepted, ignored: Linux files here have no ACLs). installd's
 // -[MIFileManager _bulkSetPropertiesForPath:...removeACL:] sets an empty ACL on every staged file; EINVAL failed
 // every app install (x86sim install).
@@ -203,7 +205,10 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 			rv = setattrlist_check_security(value, 0, next, size);
 			if (rv < 0)
 				return rv;
+			value += 16;
 		}
+		if ((alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) && (__SIZE_TYPE__)(value - next) + 4 > size)
+			return -EINVAL;
 	}
 
 	if (alist->commonattr & ATTR_CMN_CRTIME)
@@ -298,7 +303,21 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 			return errno_linux_to_bsd(rv);
 		next += 4;
 	}
-	// ATTR_CMN_FLAGS, ATTR_CMN_EXTENDED_SECURITY, ATTR_CMN_UUID, ATTR_CMN_GRPUUID, ATTR_CMN_DATA_PROTECT_FLAGS: ignored
+	if (alist->commonattr & ATTR_CMN_FLAGS)
+	{
+		uint32_t flags;
+		memcpy(&flags, next, 4);
+#if HAS_PATH
+		rv = darling_bsdflags_set(vc.path, flags);
+#else
+		char fdpath[32];
+		rv = darling_bsdflags_set(darling_bsdflags_fd_path(fd, fdpath), flags);
+#endif
+		if (rv < 0)
+			return errno_linux_to_bsd(rv);
+		next += 4;
+	}
+	// ATTR_CMN_EXTENDED_SECURITY, ATTR_CMN_UUID, ATTR_CMN_GRPUUID, ATTR_CMN_DATA_PROTECT_FLAGS: ignored
 
 	return 0;
 }

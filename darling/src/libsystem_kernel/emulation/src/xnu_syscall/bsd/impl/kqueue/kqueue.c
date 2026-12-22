@@ -2,6 +2,7 @@
 #include <darling/emulation/other/mach/foreign_hook.h>
 
 // The static dyld and PPC variants do not include libkqueue.
+int kqueue_impl(void);
 // x86Sim: libkqueue overrides these; a foreign libSystem's (the iOS simulator's) libkqueue_sim is reached by its
 // foreign hook
 __attribute__((weak, visibility("default")))
@@ -22,6 +23,14 @@ void kqueue_closed_fd(int fd)
 __attribute__((weak, visibility("default")))
 void kqueue_atfork(void)
 {
+}
+
+// libkqueue provides the kqueue whose descriptor stays in the internal range (libdispatch's own); without libkqueue
+// there is only the ordinary one
+__attribute__((weak, visibility("default")))
+int __darling_kqueue_internal(void)
+{
+	return kqueue_impl();
 }
 
 #include <stddef.h>
