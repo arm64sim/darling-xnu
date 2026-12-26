@@ -107,6 +107,20 @@ static void darling_unfair_lock_unlock(os_unfair_lock_t lock) { libsimple_lock_u
 #define os_unfair_lock_lock darling_unfair_lock_lock
 #define os_unfair_lock_unlock darling_unfair_lock_unlock
 
+// x86Sim: the two halves of sem_up, for a poster that lets a lock go in between (wq_start_one). Each sem_add needs its
+// sem_wake: a waiter that sleeps already does not see the post by itself. The waiter can also take the post and go
+// before the wake comes, and a parked thread's semaphore goes with it (it is on that thread's stack): the wake then
+// finds no waiter, no memory (EFAULT), or a waiter of whatever is there now, which has to loop as sem_down does.
+static void sem_add(int* sem)
+{
+	__atomic_add_fetch(sem, 1, __ATOMIC_RELEASE);
+}
+
+static void sem_wake(int* sem)
+{
+	__linux_futex_reterr(sem, FUTEX_WAKE, 1, NULL, 0, 0);
+}
+
 //void* __attribute__((weak)) __attribute__((visibility("default"))) pthread_getspecific(unsigned long key) { return NULL; }
 //int __attribute__((weak)) __attribute__((visibility("default"))) pthread_setspecific(unsigned long key, const void* value) { return 1; }
 
@@ -351,9 +365,13 @@ static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 			// Dequeue
 			TAILQ_REMOVE(&workq_parked_head, thread, entries);
 
-			// Resume the thread
-			sem_up(&thread->sem);
+			// Resume the thread. x86Sim: the post is made under the lock, because a thread whose idle timeout ended
+			// looks for it there to know whether it still is in the list (WQOPS_THREAD_RETURN). The wake is a system
+			// call and comes after the unlock: every other thread of the pool that starts or ends a run needs the lock
+			int* const sem = &thread->sem;
+			sem_add(sem);
 			os_unfair_lock_unlock(&workq_parked_lock);
+			sem_wake(sem);
 
 			return;
 		}
@@ -517,14 +535,17 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			// Enqueue for future WQOPS_QUEUE_REQTHREADS
 			TAILQ_INSERT_HEAD(&workq_parked_head, &me, entries);
 
-			// Decrease the amount of running threads
+			os_unfair_lock_unlock(&workq_parked_lock);
+
+			// Decrease the amount of running threads. x86Sim: after the unlock, as each sem_up is a system call. This
+			// thread is in the list by now, so whoever gets its slot finds it there; whoever took it from the list
+			// before that had a slot already
 			sem_up(&workq_sem);
 			if (wq_flags_constrained(run_flags))
+			{
 				sem_up(&workq_constrained_sem);
-
-			os_unfair_lock_unlock(&workq_parked_lock);
-			if (wq_flags_constrained(run_flags))
 				wq_cpend_drain();
+			}
 
 			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
 			// and wakes us up
@@ -670,8 +691,8 @@ int sem_down(int* sem, int timeout)
 
 void sem_up(int* sem)
 {
-	__atomic_add_fetch(sem, 1, __ATOMIC_RELEASE);
-	__linux_futex_reterr(sem, FUTEX_WAKE, 1, NULL, 0, 0);
+	sem_add(sem);
+	sem_wake(sem);
 }
 
 #define __PTHREAD_PRIORITY_CBIT_USER_INTERACTIVE 0x20
