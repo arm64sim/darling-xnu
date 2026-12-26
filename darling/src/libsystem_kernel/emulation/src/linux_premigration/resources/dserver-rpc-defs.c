@@ -7,6 +7,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
+#include <darling/emulation/linux_premigration/ext/sys/linux_time.h>
 
 #include <darlingserver/rpc.h>
 
@@ -17,10 +18,23 @@
 #endif
 
 #ifndef DSERVER_RPC_SPIN_DEFAULT
-	#define DSERVER_RPC_SPIN_DEFAULT 24
+	#define DSERVER_RPC_SPIN_DEFAULT DSERVER_RPC_SPIN_ADAPTIVE
 #endif
 
 int __dserver_rpc_spin = DSERVER_RPC_SPIN_DEFAULT;
+
+struct dserver_rpc_spin_state __dserver_rpc_spin_states[DSERVER_RPC_SPIN_SLOTS];
+
+// Only through the vDSO: a system call here would cost about as much as the look it decides about. Before
+// mach_driver_init() has found the vDSO, and on architectures without one, an adaptive thread therefore never looks.
+_Bool dserver_rpc_spin_now_us(unsigned int* now) {
+	struct timespec ts;
+	if (__darling_vdso_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+	*now = (unsigned int)ts.tv_sec * 1000000u + (unsigned int)(ts.tv_nsec / 1000);
+	return 1;
+}
 
 #ifndef VARIANT_DYLD
 VISIBLE void (*__darling_server_mapped)(uint64_t address, uint64_t length);
@@ -124,7 +138,8 @@ long __dserver_rpc_guest_recvmsg(int socket, struct bsd_msghdr* message, int fla
 
 #endif // LINUX_ABI_GUEST_BIG_ENDIAN
 
-// DARLING_RPC_SPIN=<n> (0 to 4096) sets __dserver_rpc_spin for the program (read once, at libsystem_kernel's start)
+// DARLING_RPC_SPIN=<n> (0 to 4096) sets __dserver_rpc_spin for the program: that many looks on every call (read once,
+// at libsystem_kernel's start)
 void dserver_rpc_spin_init(const char* envp[]) {
 	static const char setting[] = "DARLING_RPC_SPIN=";
 

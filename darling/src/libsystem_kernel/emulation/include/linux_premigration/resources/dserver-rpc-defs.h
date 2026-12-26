@@ -108,6 +108,93 @@ static long int dserver_rpc_hooks_send_raw(int socket, const dserver_rpc_hooks_m
 #endif
 };
 
+// How many times a thread looks for darlingserver's reply without waiting (recvmsg with MSG_DONTWAIT, then
+// DSERVER_RPC_SPIN_PAUSES spin-wait hints: under a microsecond a look) before it sleeps in recvmsg(). When the server
+// answers within a few microseconds, a thread that is still awake saves its own sleep and wakeup and the server the work
+// of waking it; when it does not, all the looks were for nothing. DARLING_RPC_SPIN=<n> in a program's environment sets it
+// (dserver-rpc-defs.c): 0 never looks, any other number looks up to that many times on every call. Without it
+// (DSERVER_RPC_SPIN_ADAPTIVE) a call looks up to DSERVER_RPC_SPIN_LOOKS times, but only while that pays off.
+#define DSERVER_RPC_SPIN_PAUSES 8
+#define DSERVER_RPC_SPIN_LOOKS 24
+#define DSERVER_RPC_SPIN_ADAPTIVE (-1)
+extern int __dserver_rpc_spin;
+
+// Each thread decides for itself whether looking pays off:
+// - It looks only when its previous call ended less than DSERVER_RPC_SPIN_GAP_US ago. darlingserver keeps looking for
+//   the next call only for a short while after one (20 us by default), so a call that comes later most likely has to
+//   wake the server, and a spin would last through that wakeup: more CPU than the thread's own sleep costs.
+// - A spin that misses (the thread sleeps for the reply anyway) costs several times what a caught reply saves, so
+//   the thread's "debt" grows by DSERVER_RPC_SPIN_MISS_COST for every miss and shrinks by one for every reply caught:
+//   the thread keeps looking while at least two thirds of its spins catch the reply. At DSERVER_RPC_SPIN_DEBT_LIMIT
+//   it stops looking, and then looks only on every DSERVER_RPC_SPIN_PROBE_EVERY-th call: a reply caught there brings
+//   it back under the limit.
+// The state is kept per RPC socket, and every thread has a socket of its own. A new thread, or a fork child, goes on with
+// what the last thread on its descriptor left, and two threads whose sockets share a slot share the estimate, without a
+// lock: it only affects how often they look, and a probe corrects a debt that is not theirs.
+#define DSERVER_RPC_SPIN_SLOTS 256
+#define DSERVER_RPC_SPIN_GAP_US 20
+#define DSERVER_RPC_SPIN_DEBT_LIMIT 8
+#define DSERVER_RPC_SPIN_MISS_COST 2
+#define DSERVER_RPC_SPIN_PROBE_EVERY 32
+
+struct dserver_rpc_spin_state {
+	unsigned int last_end_us; // when the thread's previous call ended (dserver_rpc_spin_now_us(), wraps around)
+	unsigned char debt;
+	unsigned char calls_skipped;
+};
+extern struct dserver_rpc_spin_state __dserver_rpc_spin_states[DSERVER_RPC_SPIN_SLOTS];
+
+// the monotonic clock in microseconds, truncated to 32 bits; false where only a system call can read it (dserver-rpc-defs.c)
+_Bool dserver_rpc_spin_now_us(unsigned int* now);
+
+// a hint to the CPU that this is a spin-wait loop (gives a sibling hardware thread most of the core)
+static inline void dserver_rpc_spin_hint(void) {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__builtin_arm_yield();
+#endif
+}
+
+// how many times this call looks for the reply before sleeping
+static inline int dserver_rpc_spin_looks(struct dserver_rpc_spin_state* state) {
+	if (__dserver_rpc_spin != DSERVER_RPC_SPIN_ADAPTIVE) {
+		return __dserver_rpc_spin;
+	}
+	unsigned int now;
+	if (!dserver_rpc_spin_now_us(&now) || now - __atomic_load_n(&state->last_end_us, __ATOMIC_RELAXED) >= DSERVER_RPC_SPIN_GAP_US) {
+		return 0;
+	}
+	if (__atomic_load_n(&state->debt, __ATOMIC_RELAXED) < DSERVER_RPC_SPIN_DEBT_LIMIT) {
+		return DSERVER_RPC_SPIN_LOOKS;
+	}
+	const unsigned char skipped = __atomic_load_n(&state->calls_skipped, __ATOMIC_RELAXED) + 1;
+	const _Bool probe = skipped >= DSERVER_RPC_SPIN_PROBE_EVERY;
+	__atomic_store_n(&state->calls_skipped, probe ? 0 : skipped, __ATOMIC_RELAXED);
+	return probe ? DSERVER_RPC_SPIN_LOOKS : 0;
+}
+
+// the thread has its message: whether it looked for it, and whether it caught it that way
+static inline void dserver_rpc_spin_record(struct dserver_rpc_spin_state* state, _Bool looked, _Bool caught) {
+	if (__dserver_rpc_spin != DSERVER_RPC_SPIN_ADAPTIVE) {
+		return;
+	}
+	if (looked) {
+		unsigned char debt = __atomic_load_n(&state->debt, __ATOMIC_RELAXED);
+		if (caught) {
+			debt = (debt > 0) ? debt - 1 : 0;
+		} else {
+			debt = (debt + DSERVER_RPC_SPIN_MISS_COST < DSERVER_RPC_SPIN_DEBT_LIMIT) ?
+				debt + DSERVER_RPC_SPIN_MISS_COST : DSERVER_RPC_SPIN_DEBT_LIMIT;
+		}
+		__atomic_store_n(&state->debt, debt, __ATOMIC_RELAXED);
+	}
+	unsigned int now;
+	if (dserver_rpc_spin_now_us(&now)) {
+		__atomic_store_n(&state->last_end_us, now, __ATOMIC_RELAXED);
+	}
+}
+
 // A send to an address looks the server's socket up by its path every time, more than half of the call. The thread's
 // socket is connected at its first send instead: a new one (a thread's, a fork child's) says so with ENOTCONN.
 static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
@@ -126,16 +213,6 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
 	return dserver_rpc_hooks_send_raw(socket, message);
 };
 
-// x86Sim: how many times a thread looks for darlingserver's reply without waiting (recvmsg with MSG_DONTWAIT, then
-// DSERVER_RPC_SPIN_PAUSES pause instructions: about 0.25 us a look) before it sleeps in recvmsg(). Most calls are
-// answered within a few microseconds, and a thread that is still awake then saves its own sleep and wakeup and the
-// server the work of waking it: a sleeping round trip over the socket costs about 3 us on its own, one where both
-// ends are awake about 1 us. The pauses leave the core's other hardware thread (often the server, or the thread
-// that will reply) most of its time. 0: always sleep at once (as before). DARLING_RPC_SPIN=<n> in a program's
-// environment sets it (dserver-rpc-defs.c).
-#define DSERVER_RPC_SPIN_PAUSES 8
-extern int __dserver_rpc_spin;
-
 #ifndef VARIANT_DYLD
 // x86Sim: called with the address and length of what darlingserver maps into the process where it likes (a message's
 // out-of-line data, vm_read's copy). A program with 16K pages frees that in whole pages of its own; its translator sets
@@ -149,8 +226,12 @@ static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_
 	// for the next message, or a descriptor that comes with it (an S2C mmap after an S2C munmap) would be dropped.
 	__typeof__(out_message->msg_controllen) controllen = out_message->msg_controllen;
 
+	struct dserver_rpc_spin_state* spin_state = &__dserver_rpc_spin_states[(unsigned int)socket % DSERVER_RPC_SPIN_SLOTS];
+	const int looks = dserver_rpc_spin_looks(spin_state);
+	int spin;
+
 retry:
-	for (int spin = __dserver_rpc_spin; ; spin--) {
+	for (spin = looks; ; spin--) {
 		out_message->msg_controllen = controllen;
 		const int flags = (spin > 0) ? LINUX_MSG_DONTWAIT : 0;
 #ifdef LINUX_ABI_GUEST_BIG_ENDIAN
@@ -164,16 +245,13 @@ retry:
 			break;
 		}
 		for (int pause = 0; pause < DSERVER_RPC_SPIN_PAUSES; pause++) {
-#if defined(__x86_64__) || defined(__i386__)
-			__builtin_ia32_pause();
-#elif defined(__aarch64__)
-			__builtin_arm_yield();
-#endif
+			dserver_rpc_spin_hint();
 		}
 	}
 	if (ret < 0) {
 		return ret;
 	}
+	dserver_rpc_spin_record(spin_state, looks > 0, spin > 0);
 
 	if (ret >= sizeof(dserver_s2c_callhdr_t)) {
 		dserver_s2c_callhdr_t* callhdr = out_message->msg_iov->iov_base;
