@@ -1723,6 +1723,12 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
 {
 	struct vchroot_unexpand_args args;
 
+	// the sizes the kernel takes; a negative one counts as a large one
+	if ((uint32_t)bufsize < PROC_PIDPATHINFO_SIZE)
+		return -ENOMEM;
+	if ((uint32_t)bufsize > PROC_PIDPATHINFO_MAXSIZE)
+		return -EOVERFLOW;
+
 	int rv = executable_path(pid, args.path, sizeof(args.path));
 
 	if (rv < 0) 
@@ -1739,6 +1745,13 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
 	if (rv != 0)
 		return rv;
 
+	if (strlen(args.path) >= (size_t)bufsize)
+		return -ENOSPC;
+	if (buffer == NULL)
+		return -EFAULT;
+
+	// strncpy() clears the rest of the buffer, which the kernel does too.
+	// The call returns 0, not a length: proc_pidpath() measures the string.
 	strncpy(buffer, args.path, bufsize);
 	// x86Sim: XNU's PROC_PIDPATHINFO returns 0 on success (proc_pidpathinfo() never sets retval; libproc's
 	// proc_pidpath() takes the strlen itself). CloudKit's CKPIDIsStillAlive() calls proc_pidinfo() directly and wants
