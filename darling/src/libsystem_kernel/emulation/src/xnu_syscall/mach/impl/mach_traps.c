@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <mach/mach_init.h>
 #include <mach/vm_page_size.h>
@@ -83,17 +84,32 @@ mach_msg_return_t mach_msg_trap_impl(
 struct ool_free_range { uint64_t start, end; };
 
 // the page ranges of the message's out-of-line buffers with `deallocate` set; 0: none, -1: leave them to the server
-// (a layout this does not walk, or too many)
+// (a layout this does not walk, too many, or a message that can't be read: then the server's copyin fails too, and
+// the caller gets MACH_SEND_INVALID_DATA instead of a fault here)
 static int ool_free_collect(const mach_msg_header_t* msg, mach_msg_size_t send_size, struct ool_free_range* out)
 {
 #ifdef __LP64__
-	if (msg == NULL || !(msg->msgh_bits & MACH_MSGH_BITS_COMPLEX))
-		return 0;
-	if (send_size < sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t))
+	// the header and as many descriptors as are looked at
+	struct
+	{
+		mach_msg_header_t header;
+		mach_msg_body_t body;
+		uint8_t descriptors[(OOL_FREE_MAX + 1) * 16];
+	} copy;
+	if (send_size < offsetof(__typeof__(copy), descriptors) + 12)
+		return 0; // no room for a descriptor
+	const unsigned long wanted = send_size < sizeof(copy) ? send_size : sizeof(copy);
+	struct { void* base; unsigned long length; } local = { &copy, wanted }, remote = { (void*) msg, wanted };
+	const long length = LINUX_SYSCALL(__NR_process_vm_readv, LINUX_SYSCALL0(__NR_getpid), &local, 1, &remote, 1, 0);
+	if (length < (long) sizeof(copy.header))
 		return -1;
-	const mach_msg_body_t* body = (const mach_msg_body_t*) (msg + 1);
-	const uint8_t* d = (const uint8_t*) (body + 1);
-	const uint8_t* end = (const uint8_t*) msg + send_size;
+	if (!(copy.header.msgh_bits & MACH_MSGH_BITS_COMPLEX))
+		return 0;
+	if (length < (long) offsetof(__typeof__(copy), descriptors))
+		return -1;
+	const mach_msg_body_t* body = &copy.body;
+	const uint8_t* d = copy.descriptors;
+	const uint8_t* end = (const uint8_t*) &copy + length;
 	int n = 0;
 	for (mach_msg_size_t i = 0; i < body->msgh_descriptor_count; i++)
 	{
@@ -583,32 +599,27 @@ kern_return_t _kernelrpc_mach_vm_deallocate_trap_impl(
 	}
 }
 
-// x86Sim: purgeable memory. Darling never purges anything (VM_FLAGS_PURGABLE allocations are
-// plain anonymous memory), so every object is and stays nonvolatile: SET_STATE succeeds and
-// reports the old state as VM_PURGABLE_NONVOLATILE ("not emptied"), GET_STATE reports it too.
-// The unimplemented trap failed with KERN_FAILURE; Apple's SQLite page cache (purgeableCache*,
-// vm_purgable_control on every chunk retain/unpin) then failed page fetches.
+// Purgeable memory is never purged here, so it always reports to be nonvolatile, with its contents in place. darlingserver
+// gives the same answer for the memory of other tasks.
 kern_return_t _kernelrpc_mach_vm_purgable_control_trap_impl(
 				mach_port_name_t target,
-				mach_vm_offset_t address,
-				int control,
+				mach_vm_address_t address,
+				vm_purgable_t control,
 				int* state
 )
 {
+	// libsyscall sends a message to the task then
 	if (target != 0 && target != mach_task_self())
 		return MACH_SEND_INVALID_DEST;
 
-	switch (control)
-	{
-		// Align 1: 2 is VM_PURGABLE_PURGE_ALL and 3 VM_PURGABLE_SET_STATE_FROM_KERNEL (osfmk/mach/vm_purgable.h); they
-		// were swapped. XNU's mach_vm_purgable_control (vm_user.c) refuses FROM_KERNEL from user space.
-		case 0: // VM_PURGABLE_SET_STATE
-		case 1: // VM_PURGABLE_GET_STATE
-			if (state == NULL)
+	switch (control) {
+		case VM_PURGABLE_SET_STATE:
+		case VM_PURGABLE_GET_STATE:
+			if (!state)
 				return KERN_INVALID_ARGUMENT;
-			*state = 0; // VM_PURGABLE_NONVOLATILE
+			*state = VM_PURGABLE_NONVOLATILE;
 			return KERN_SUCCESS;
-		case 2: // VM_PURGABLE_PURGE_ALL
+		case VM_PURGABLE_PURGE_ALL:
 			return KERN_SUCCESS;
 		default:
 			return KERN_INVALID_ARGUMENT;
