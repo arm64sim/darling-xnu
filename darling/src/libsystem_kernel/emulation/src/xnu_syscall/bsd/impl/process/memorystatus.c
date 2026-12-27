@@ -205,8 +205,8 @@ void x86sim_jetsam_spawned(int priority)
 	js_write(pid, &st);
 }
 
-// x86Sim: memorystatus_control (440). Every command succeeds and queries report nothing (0 bytes), as before
-// (failing it made the user containermanagerd crash at startup); a band change is recorded.
+// x86Sim: memorystatus_control (440). Commands succeed and queries report nothing (0 bytes; failing every one made the
+// user containermanagerd crash at startup), but for those below; a band change is recorded.
 long sys_memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void* buffer, unsigned long size)
 {
 	if (command != 2)
@@ -223,6 +223,16 @@ long sys_memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, voi
 		case 28: // MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB
 		case 36: // MEMORYSTATUS_CMD_REARM_MEMLIMIT
 			return -EINVAL;
+		// Success without the caller's buffer written leaves it reading its own stack. WebKit sizes itself by its limit
+		// (WTF::availableMemory): a 0 there made every WebAssembly.Memory fail (x86sim#1012). Only a process with
+		// com.apple.private.memorystatus may ask; WebKit's have none on a Mac and take its default for that, 896 MB.
+		case 8:  // MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES
+			return -EPERM;
+		case 13: // MEMORYSTATUS_CMD_GET_MEMLIMIT_EXCESS (kbd): the bytes over a limit nothing has here
+			if (buffer == 0 || size != sizeof(uint64_t))
+				return -EINVAL;
+			*(uint64_t*)buffer = 0;
+			return 0;
 	}
 	if (command == 2 /* MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES */ && pid > 0 && buffer != 0 && size >= 16)
 	{
