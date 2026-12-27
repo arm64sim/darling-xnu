@@ -319,7 +319,11 @@ sysctl_handler(handle_cpufrequency)
 sysctl_handler(handle_cpu64bitcapable)
 {
 	sysctl_handle_size(sizeof(int));
+#if defined(__ppc__)
+	*((int*) old) = 0; // the emulated processors are 32-bit ones
+#else
 	*((int*) old) = 1; // Darling only supports 64-bit CPUs
+#endif
 	return 0;
 }
 
