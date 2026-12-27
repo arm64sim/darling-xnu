@@ -74,6 +74,7 @@ long sys_access_extended(void* entries, unsigned long size, int* results, int ui
 	const char* base = (const char*) entries;
 	unsigned long count, i;
 	const char* path = 0;
+	char last[1024];
 
 	if (size < sizeof(*desc) || size > ACCESSX_MAX_TABLESIZE || !entries || !results)
 		return -EINVAL;
@@ -91,7 +92,20 @@ long sys_access_extended(void* entries, unsigned long size, int* results, int ui
 		{
 			if (off < count * sizeof(*desc) || off >= size)
 				return -EINVAL;
+			unsigned long left = size - 1 - off, len = 0;
 			path = base + off;
+			while (len < left && path[len] != '\0')
+				len++;
+			if (len == left && path[len] != '\0')
+			{
+				// The last byte of the table counts as a NUL without writing to caller memory.
+				if (len >= sizeof(last))
+					return -ENAMETOOLONG;
+				for (unsigned long j = 0; j < len; j++)
+					last[j] = path[j];
+				last[len] = '\0';
+				path = last;
+			}
 		}
 		else if (!path)
 			return -EINVAL;
