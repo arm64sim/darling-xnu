@@ -247,3 +247,35 @@ void __dserver_rpc_hooks_printf(const char* format, ...) {
 #endif
 	va_end(args);
 }
+
+#ifdef DSERVER_RPC_SELF_VOUCHER
+#include <darling/emulation/common/tsd.h>
+#include <darlingserver/rpc.h>
+
+_Bool __dserver_rpc_self_voucher_unsent;
+
+long int __dserver_rpc_hooks_send_with_voucher(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+	void* const unsent = _pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER_UNSENT);
+	dserver_rpc_callhdr_t* const call = message->msg_iov->iov_base;
+	if (unsent == NULL || message->msg_iovlen != 1 || call->number == dserver_callnum_s2c || call->number == dserver_callnum_push_reply ||
+			(call->number & DSERVER_CALL_UNMANAGED_FLAG) != 0) {
+		return dserver_rpc_hooks_send_connected(socket, message);
+	}
+
+	uint32_t voucher = (uint32_t)(uintptr_t)unsent;
+	dserver_rpc_hooks_iovec_t parts[2] = { *message->msg_iov, { .iov_base = &voucher, .iov_len = sizeof(voucher) } };
+	dserver_rpc_hooks_msghdr_t both = *message;
+	both.msg_iov = parts;
+	both.msg_iovlen = 2;
+	call->number |= DSERVER_CALL_SELF_VOUCHER_FLAG;
+	long int sent = dserver_rpc_hooks_send_connected(socket, &both);
+	call->number &= ~DSERVER_CALL_SELF_VOUCHER_FLAG;
+	if (sent < 0) {
+		return sent;
+	}
+	// a signal handler that ran meanwhile can have set another one, which this message has replaced again
+	const uint32_t now = (uint32_t)(uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER);
+	_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_UNSENT, now == voucher ? NULL : (void*)(1ul << 32 | now));
+	return sent - (long int)sizeof(voucher);
+}
+#endif

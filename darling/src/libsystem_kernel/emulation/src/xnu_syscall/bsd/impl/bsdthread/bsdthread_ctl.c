@@ -21,7 +21,7 @@
 #include <pthread/priority_private.h>
 
 #if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
-_Bool __dserver_rpc_self_voucher_unsent;
+extern _Bool __dserver_rpc_self_voucher_unsent; // dserver-rpc-defs.c
 #endif
 
 // libdispatch also sets the voucher the thread has already. Then there is nothing to do as long as the name has been a
@@ -36,7 +36,7 @@ static long set_self_voucher(mach_port_name_t voucher)
 
 #if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
 	// Only the thread itself can ask for its voucher, with an RPC, and libdispatch sets one or two for each work item. So a set
-	// that can't fail waits for the thread's next RPC, which takes it along (dserver_rpc_hooks_send_message()). The thread
+	// that can't fail waits for the thread's next RPC, which takes it along (dserver-rpc-defs.c). The thread
 	// keeps the right meanwhile, as libdispatch does: a voucher whose last right another thread releases before is not set.
 	if (voucher == MACH_PORT_NULL || mach_sq_is_voucher(voucher)) {
 		__atomic_store_n(&__dserver_rpc_self_voucher_unsent, true, __ATOMIC_RELAXED);
