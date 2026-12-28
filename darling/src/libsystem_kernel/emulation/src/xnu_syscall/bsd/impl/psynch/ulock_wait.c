@@ -140,6 +140,29 @@ static long ulock_wait64(void* addr, uint64_t value, uint64_t timeout_ns, uint32
 	return LINUX_SYSCALL(__NR_futex_waitv, words, 2, 0, timeout, MONOTONIC_CLOCK);
 }
 
+// Arm64Sim: XNU ends the wait with EINTR once a handler of the application ran, with SA_RESTART too. Linux restarts a
+// futex wait without a timeout for SA_RESTART, and never one with a timeout: so every wait has one (an absolute one,
+// which a wait made again keeps), and it is made again when only Darling's own signals (a suspended thread, a call from
+// darlingserver) interrupted it. Test: arm64sim's tests/arm64/sigblock.c. (futex_waitv() is always restarted.)
+#define ULOCK_FUTEX_WAIT_BITSET 9
+#define ULOCK_FUTEX_MATCH_ANY 0xffffffffl
+static long ulock_wait32(void* addr, uint64_t value, uint64_t timeout_ns, uint32_t futex_flags, bool cancel_point)
+{
+	struct timespec until = { 0x7fffffff, 0 };
+
+	if (timeout_ns != 0)
+	{
+		struct timespec now;
+		LINUX_SYSCALL(__NR_clock_gettime, MONOTONIC_CLOCK, &now);
+		uint64_t ns = (uint64_t) now.tv_nsec + timeout_ns % 1000000000ull;
+		uint64_t sec = (uint64_t) now.tv_sec + timeout_ns / 1000000000ull + ns / 1000000000ull;
+		if (sec < 0x7fffffff)
+			until = (struct timespec) { (long) sec, (long) (ns % 1000000000ull) };
+	}
+	return pthread_syscall_restart(cancel_point, (long) addr, ULOCK_FUTEX_WAIT_BITSET | futex_flags, (long) value,
+		(long) &until, 0, ULOCK_FUTEX_MATCH_ANY, __NR_futex);
+}
+
 static long ulock_wait_ns(uint32_t operation, void* addr, uint64_t value, uint64_t timeout_ns);
 
 // timeout is in us
@@ -172,20 +195,12 @@ long sys_ulock_wait2(uint32_t operation, void* addr, uint64_t value, uint64_t ti
 static long ulock_wait_ns(uint32_t operation, void* addr, uint64_t value, uint64_t timeout)
 {
 	int ret, op;
-	struct timespec ts;
-
-	if (timeout > 0)
-	{
-		ts.tv_sec = timeout / 1000000000ull;
-		ts.tv_nsec = timeout % 1000000000ull;
-	}
 
 	op = operation & XNU_UL_OPCODE_MASK;
 	if (op == XNU_UL_COMPARE_AND_WAIT || op == XNU_UL_UNFAIR_LOCK ||
 		op == XNU_UL_COMPARE_AND_WAIT_SHARED || op == XNU_UL_UNFAIR_LOCK64_SHARED ||
 		op == XNU_UL_COMPARE_AND_WAIT64 || op == XNU_UL_COMPARE_AND_WAIT64_SHARED)
 	{
-		struct timespec* tsp = (timeout != 0) ? &ts : NULL;
 		// (upstream Darling) operations on memory shared between processes must use the shared futex key
 		uint32_t futex_flags = xnu_ulock_op_is_shared(op) ? 0 : FUTEX_PRIVATE_FLAG;
 		bool cancel_point = (operation & XNU_ULF_WAIT_CANCEL_POINT) != 0;
@@ -205,12 +220,8 @@ static long ulock_wait_ns(uint32_t operation, void* addr, uint64_t value, uint64
 				ret = -LINUX_EAGAIN;
 			// like xnu's ulock_wait, a cancellation point wait acts on a pending cancel first,
 			// and is interrupted (with EINTR) when the thread is marked for cancellation while it waits
-			else if (cancel_point)
-				ret = pthread_cancelable_syscall((long) addr, FUTEX_WAIT | futex_flags,
-					(long) value, (long) tsp, 0, 0, __NR_futex);
 			else
-				ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAIT | futex_flags,
-					value, tsp);
+				ret = ulock_wait32(addr, value, timeout, futex_flags, cancel_point);
 		}
 
 		uint32_t left = counted ? ulock_waiter_remove(addr) : 0;
