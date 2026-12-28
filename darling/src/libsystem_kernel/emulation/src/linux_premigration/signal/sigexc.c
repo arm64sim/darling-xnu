@@ -561,6 +561,21 @@ static void cancel_interrupted_syscall(struct linux_ucontext* ctxt)
 #endif
 }
 
+// Arm64Sim: a wait that a handler of the guest ends although Linux restarts it (pthread_canceled.c)
+static void end_restarted_wait(struct linux_ucontext* ctxt)
+{
+	struct linux_gregset* regs = &ctxt->uc_mcontext.gregs;
+#if defined(__x86_64__)
+	regs->rip = pthread_syscall_handler_ran(regs->rip, regs->rax);
+#elif defined(__i386__)
+	regs->eip = pthread_syscall_handler_ran(regs->eip, regs->eax);
+#elif defined(__aarch64__) || defined(__arm64__)
+	regs->pc = pthread_syscall_handler_ran(regs->pc, regs->regs[8]);
+#elif defined(__ppc__)
+	regs->srr0 = pthread_syscall_handler_ran(regs->srr0, regs->r[0]);
+#endif
+}
+
 void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 	// a suspension must wait until this thread has woken the waiter of a message it just queued
@@ -1769,6 +1784,8 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 
 			// a psynch wait this signal interrupts ends before the handler runs, as in XNU
 			psynch_inproc_signal_arrived();
+			if (ctxt)
+				end_restarted_wait(ctxt);
 
 			// Update the signal mask to what the application actually wanted
 			// sig_masks holds the Darwin-numbered mask given to sigaction()

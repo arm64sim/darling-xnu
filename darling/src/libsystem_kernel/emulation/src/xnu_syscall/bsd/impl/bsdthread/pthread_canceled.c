@@ -225,6 +225,25 @@ __asm__(
 #	error Missing assembly!
 #endif
 
+// Arm64Sim: Linux restarts futex_waitv() after a handler with SA_RESTART, with a timeout too, where XNU's wait ends with
+// EINTR. It is made in the window above, where the signal handler finds it: the kernel has pointed the thread back at the
+// syscall instruction, with the number in its register, and pthread_syscall_handler_ran() moves it to the exit.
+#ifndef __NR_futex_waitv
+#	define __NR_futex_waitv 449
+#endif
+
+static bool ended_by_handler(int nr)
+{
+	return nr == __NR_futex_waitv;
+}
+
+// in the window, but not a cancellation point
+static long uncancelable_window_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
+{
+	static volatile uint8_t unmarked;
+	return linux_syscall_cancelable(a1, a2, a3, a4, a5, a6, nr, &unmarked);
+}
+
 static long cancelable_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
 {
 	volatile uint8_t* slot = cancel_slot();
@@ -239,6 +258,8 @@ static long cancelable_syscall(long a1, long a2, long a3, long a4, long a5, long
 
 		// cancellation is disabled (or the cancel was already acted on), and darlingserver
 		// neither marks nor interrupts a marked thread again, so there is nothing to watch for
+		if (ended_by_handler(nr))
+			return uncancelable_window_syscall(a1, a2, a3, a4, a5, a6, nr);
 		return linux_syscall_direct(a1, a2, a3, a4, a5, a6, nr);
 	}
 
@@ -264,6 +285,15 @@ long pthread_cancelable_syscall(long a1, long a2, long a3, long a4, long a5, lon
 	return linux_abi_call(cancelable_syscall, a1, a2, a3, a4, a5, a6, nr);
 #else
 	return cancelable_syscall(a1, a2, a3, a4, a5, a6, nr);
+#endif
+}
+
+static long window_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
+{
+#ifdef LINUX_ABI_GUEST_BIG_ENDIAN
+	return linux_abi_call(uncancelable_window_syscall, a1, a2, a3, a4, a5, a6, nr);
+#else
+	return uncancelable_window_syscall(a1, a2, a3, a4, a5, a6, nr);
 #endif
 }
 
@@ -308,6 +338,7 @@ long pthread_syscall_restart(bool cancelable, long a1, long a2, long a3, long a4
 	{
 		unsigned long handlers = track_handlers ? sigexc_handlers_run() : 0;
 		long ret = cancelable ? pthread_cancelable_syscall(a1, a2, a3, a4, a5, a6, nr)
+			: ended_by_handler(nr) ? window_syscall(a1, a2, a3, a4, a5, a6, nr)
 			: linux_syscall(a1, a2, a3, a4, a5, a6, nr);
 
 		if (ret != -LINUX_EINTR || !track_handlers)
@@ -322,6 +353,13 @@ long pthread_syscall_restart(bool cancelable, long a1, long a2, long a3, long a4
 uintptr_t pthread_cancelable_syscall_interrupted(uintptr_t ip)
 {
 	if (ip >= linux_syscall_cancelable_window[0] && ip < linux_syscall_cancelable_window[1] && cancel_marked())
+		return linux_syscall_cancelable_window[2];
+	return ip;
+}
+
+uintptr_t pthread_syscall_handler_ran(uintptr_t ip, uintptr_t nr)
+{
+	if (ip >= linux_syscall_cancelable_window[0] && ip < linux_syscall_cancelable_window[1] && ended_by_handler((int) nr))
 		return linux_syscall_cancelable_window[2];
 	return ip;
 }

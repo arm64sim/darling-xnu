@@ -135,15 +135,15 @@ static long ulock_wait64(void* addr, uint64_t value, uint64_t timeout_ns, uint32
 		timeout = &abs_timeout;
 	}
 
-	if (cancel_point)
-		return pthread_cancelable_syscall((long) words, 2, 0, (long) timeout, MONOTONIC_CLOCK, 0, __NR_futex_waitv);
-	return LINUX_SYSCALL(__NR_futex_waitv, words, 2, 0, timeout, MONOTONIC_CLOCK);
+	// Arm64Sim: ends with EINTR after a handler of the application, as ulock_wait32()
+	return pthread_syscall_restart(cancel_point, (long) words, 2, 0, (long) timeout, MONOTONIC_CLOCK, 0, __NR_futex_waitv);
 }
 
 // Arm64Sim: XNU ends the wait with EINTR once a handler of the application ran, with SA_RESTART too. Linux restarts a
 // futex wait without a timeout for SA_RESTART, and never one with a timeout: so every wait has one (an absolute one,
 // which a wait made again keeps), and it is made again when only Darling's own signals (a suspended thread, a call from
-// darlingserver) interrupted it. Test: arm64sim's tests/arm64/sigblock.c. (futex_waitv() is always restarted.)
+// darlingserver) interrupted it. Test: arm64sim's tests/arm64/sigblock.c. (Linux restarts futex_waitv() with a
+// timeout too: pthread_canceled.c.)
 #define ULOCK_FUTEX_WAIT_BITSET 9
 #define ULOCK_FUTEX_MATCH_ANY 0xffffffffl
 static long ulock_wait32(void* addr, uint64_t value, uint64_t timeout_ns, uint32_t futex_flags, bool cancel_point)

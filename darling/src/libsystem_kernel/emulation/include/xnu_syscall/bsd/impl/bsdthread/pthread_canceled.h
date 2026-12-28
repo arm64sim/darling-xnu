@@ -28,6 +28,7 @@ long pthread_cancelable_syscall(long a1, long a2, long a3, long a4, long a5, lon
 // cancellation is disabled, the thread has already acted on the cancel, or the signal is ignored), it makes the
 // syscall again. A timeout has to be one that Linux updates (ppoll(), pselect6()) or an absolute one; the
 // timeout of a socket (SO_RCVTIMEO, SO_SNDTIMEO) starts again.
+// futex_waitv() ends after a handler of the guest with SA_RESTART too (see pthread_syscall_handler_ran()).
 long pthread_syscall_restart(bool cancelable, long a1, long a2, long a3, long a4, long a5, long a6, int nr);
 
 // For a wait that XNU makes abort-safe, such as a Mach message wait: marking the thread for cancellation while it
@@ -47,5 +48,9 @@ bool pthread_abortable_wait_end(struct pthread_abortable_wait* wait, long ret);
 // for the handler of the signal that darlingserver interrupts a cancelable syscall with:
 // takes the interrupted instruction pointer and returns the one to resume at
 uintptr_t pthread_cancelable_syscall_interrupted(uintptr_t ip);
+
+// for the handler of a signal of the guest, before the guest's handler runs: takes the interrupted instruction pointer
+// and system call number register, and returns the one to resume at
+uintptr_t pthread_syscall_handler_ran(uintptr_t ip, uintptr_t nr);
 
 #endif // PTHREAD_CANCELED_H
