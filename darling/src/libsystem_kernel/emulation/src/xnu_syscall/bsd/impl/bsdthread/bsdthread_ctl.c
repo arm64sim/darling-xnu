@@ -3,6 +3,7 @@
 
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_ctl.h>
 #include <darling/emulation/linux_premigration/resources/dserver-rpc-ring.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 #include <darling/emulation/common/tsd.h>
 
 #include <mach/kern_return.h>
@@ -14,28 +15,57 @@
 
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/sysctl.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
 #include <darlingserver/rpc.h>
 
 #include <pthread/bsdthread_private.h>
 #include <pthread/priority_private.h>
 
+// libdispatch also sets the voucher the thread has already. Then there is nothing to do as long as the name has been a
+// send right all the time since: it still names the voucher darlingserver keeps for the thread.
 static long set_self_voucher(mach_port_name_t voucher)
 {
-	int status = dserver_rpc_thread_set_voucher(voucher);
-	if (status < 0)
-		return errno_linux_to_bsd(status);
-	return status == KERN_SUCCESS ? 0 : -ENOENT;
+	const uint32_t* ended = mach_sq_name_ended(voucher);
+	const uintptr_t count = ended != NULL ? (uintptr_t)__atomic_load_n(ended, __ATOMIC_ACQUIRE) + 1 : 0;
+	if (count != 0 && (uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER_COUNT) == count &&
+			(uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER) == voucher)
+		return 0;
+
+	// Only the thread itself can ask for its voucher, with an RPC, and libdispatch sets one or two for each work item. So a set
+	// that can't fail waits for the thread's next RPC, which takes it along. The thread keeps the right meanwhile, as
+	// libdispatch does: a voucher whose last right another thread releases before is not set.
+	if ((voucher != MACH_PORT_NULL && !mach_sq_is_voucher(voucher)) || !dserver_rpc_voucher_with_next_call(voucher)) {
+		// (one that waits goes along with this call: the thread keeps it when this one is refused)
+		int status = dserver_rpc_thread_set_voucher(voucher);
+		if (status < 0)
+			return errno_linux_to_bsd(status);
+		if (status != KERN_SUCCESS)
+			return -ENOENT;
+	}
+	_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER, (void*)(uintptr_t)voucher);
+	_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_COUNT, (void*)count);
+	return 0;
 }
 
+// libdispatch calls this for most work items, and mostly with the QoS the thread has already. Only this call changes
+// what darlingserver keeps, so the thread remembers it and asks only for another one.
 static long set_self_qos(pthread_priority_t priority)
 {
-	int status = dserver_rpc_thread_set_requested_qos(_pthread_priority_thread_qos(priority),
-			_pthread_priority_relpri(priority));
+	const thread_qos_t qos = _pthread_priority_thread_qos(priority);
+	const int relpri = _pthread_priority_relpri(priority);
+	void* const wanted = (void*)(uintptr_t)(1u << 16 | qos << 8 | (uint8_t)relpri); // never 0, a new thread's value
+	if (_pthread_getspecific_direct(__PTK_DARLING_SELF_QOS) == wanted)
+		return 0;
+
+	int status = dserver_rpc_thread_set_requested_qos(qos, relpri);
 	if (status < 0)
 		return errno_linux_to_bsd(status);
 	if (status == KERN_TERMINATED)
 		return -ESRCH;
-	return status == KERN_SUCCESS ? 0 : -EINVAL;
+	if (status != KERN_SUCCESS)
+		return -EINVAL;
+	_pthread_setspecific_direct(__PTK_DARLING_SELF_QOS, wanted);
+	return 0;
 }
 
 static long qos_max_parallelism(thread_qos_t qos, uintptr_t flags)

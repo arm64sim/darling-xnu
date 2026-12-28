@@ -144,12 +144,15 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/ioctl/socket.c
 	src/xnu_syscall/bsd/helper/misc/common_at.c
 	src/xnu_syscall/bsd/helper/misc/readline.c
+	src/xnu_syscall/bsd/helper/misc/boottime.c
 	src/xnu_syscall/bsd/helper/misc/fdpath.c
 	src/xnu_syscall/bsd/helper/misc/dataless.c
 	src/xnu_syscall/bsd/helper/misc/fstore_passthrough.c
 	src/xnu_syscall/bsd/helper/misc/binpref.c
 	src/xnu_syscall/bsd/helper/misc/nofile_limit.c
+	src/xnu_syscall/bsd/helper/misc/fd_confined.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
+	src/xnu_syscall/bsd/helper/misc/process_facts.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
 	src/xnu_syscall/bsd/helper/misc/platform_identity.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
@@ -168,6 +171,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/network/sostate.c
 	src/xnu_syscall/bsd/helper/network/sockutil.c
 	src/xnu_syscall/bsd/helper/network/kernel_control.c
+	src/xnu_syscall/bsd/helper/network/local_peercred.c
 	src/xnu_syscall/bsd/helper/network/nosigpipe.c
 	src/xnu_syscall/bsd/helper/network/tcpinfo.c
 	src/xnu_syscall/bsd/helper/network/sockextra.c
@@ -226,6 +230,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/misc/getrlimit.c
 	src/xnu_syscall/bsd/impl/misc/getrusage.c
 	src/xnu_syscall/bsd/impl/misc/iopolicysys.c
+	src/xnu_syscall/bsd/impl/misc/memorystatus_get_level.c
 	src/xnu_syscall/bsd/impl/misc/kdebug_trace.c
 	src/xnu_syscall/bsd/impl/misc/mac_syscall.c
 	src/xnu_syscall/bsd/impl/misc/os_fault_with_payload.c
@@ -342,6 +347,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/dup2.c
 	src/xnu_syscall/bsd/impl/unistd/exit.c
 	src/xnu_syscall/bsd/impl/unistd/faccessat.c
+	src/xnu_syscall/bsd/impl/unistd/access_extended.c
 	src/xnu_syscall/bsd/impl/unistd/fchdir.c
 	src/xnu_syscall/bsd/impl/unistd/fchflags.c
 	src/xnu_syscall/bsd/impl/unistd/fchmod.c
@@ -438,6 +444,7 @@ set(xnu_syscall_mach_sources
 	src/xnu_syscall/mach/impl/mach_traps.c
 	src/xnu_syscall/mach/impl/mach_msg_order.c
 	src/xnu_syscall/mach/impl/mach_sq.c
+	src/xnu_syscall/mach/impl/mach_lazy_set.c
 	${CMAKE_SOURCE_DIR}/src/external/darlingserver/sq/mach-sq.c
 )
 

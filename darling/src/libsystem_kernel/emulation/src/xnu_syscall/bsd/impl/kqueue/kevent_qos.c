@@ -818,9 +818,11 @@ extern void __simple_fprintf(int fd, const char* format, ...);
 
 // x86Sim (debug): if /private/var/tmp/x86sim-wqdbg exists, the manager logs the events it receives to
 // /private/tmp/x86sim-wqmgr.<pid>.log: the first 300, then one in 20000 (finds a knote that fires nonstop)
-static int wq_dbg_fd = -2;
+static int wq_dbg_fd = -2; // -2: not looked up yet
 static unsigned long wq_dbg_n;
-static void wq_dbg_event(const struct kevent64_s* ev, bool live, uint32_t qos, uint64_t workloop)
+
+// Whether the trace is on (looked up by the first caller). Test it before formatting anything for the trace
+static bool wq_dbg_on(void)
 {
 	if (wq_dbg_fd == -2)
 	{
@@ -834,7 +836,12 @@ static void wq_dbg_event(const struct kevent64_s* ev, bool live, uint32_t qos, u
 			wq_dbg_fd = sys_open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
 		}
 	}
-	if (wq_dbg_fd < 0 || ev == NULL)
+	return wq_dbg_fd >= 0;
+}
+
+static void wq_dbg_event(const struct kevent64_s* ev, bool live, uint32_t qos, uint64_t workloop)
+{
+	if (!wq_dbg_on())
 		return;
 	wq_dbg_n++;
 	if (wq_dbg_n > 20000)
@@ -850,9 +857,7 @@ static void wq_dbg_event(const struct kevent64_s* ev, bool live, uint32_t qos, u
 // x86Sim (debug, same switch): one timestamped line (ms field is 1000 + ms)
 void wq_dbg_line(const char* what, long a, long b, long c)
 {
-	if (wq_dbg_fd == -2)
-		wq_dbg_event(NULL, false, 0, 0);
-	if (wq_dbg_fd < 0)
+	if (!wq_dbg_on())
 		return;
 	struct { long s; long ns; } ts = {0, 0};
 	LINUX_SYSCALL(__NR_clock_gettime, 0 /* CLOCK_REALTIME */, &ts);
@@ -1105,11 +1110,15 @@ static uint32_t wl_self(void)
 	return wl_port_mask((uintptr_t) _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_MACH_THREAD_SELF));
 }
 
-// x86Sim (debug): with /private/var/tmp/x86sim-wqdbg, the workloop trace goes to the same timestamped log
-static char wl_trace_buf[256];
+// x86Sim (debug): with /private/var/tmp/x86sim-wqdbg, the workloop trace goes to the same timestamped log. Every
+// kevent_id passes here, in part with wl_lock held, so nothing is formatted while the trace is off
 #define WLTRACE(...) do { \
-		__simple_snprintf(wl_trace_buf, sizeof(wl_trace_buf), __VA_ARGS__); \
-		wq_dbg_line(wl_trace_buf, 0, 0, 0); \
+		if (wq_dbg_on()) \
+		{ \
+			char wl_trace_buf[256]; \
+			__simple_snprintf(wl_trace_buf, sizeof(wl_trace_buf), __VA_ARGS__); \
+			wq_dbg_line(wl_trace_buf, 0, 0, 0); \
+		} \
 	} while (0)
 
 static struct workloop* wl_get_locked(uint64_t id)

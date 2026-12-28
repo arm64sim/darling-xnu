@@ -6,6 +6,7 @@
 
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/process_facts.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -54,6 +55,7 @@
 #define CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xfade7172
 
 #define CSOPS_MAX_SIGNATURE (4 * 1024 * 1024)
+#define CSOPS_MAX_PATH 1024
 
 extern long sys_getpid(void);
 
@@ -74,6 +76,7 @@ static long pread_full(int fd, void* buf, unsigned long len, long long off)
 /*
  * Load the embedded signature (SuperBlob) of `pid`'s executable into memory
  * allocated with sys_mmap; *size gets its length. Returns 0, or a negative BSD errno.
+ * `path` gets the executable's path (valid unless pid does not exist).
  */
 struct sim_ents
 {
@@ -82,10 +85,8 @@ struct sim_ents
 	int fd;            // open executable when sections were found, else -1
 };
 
-static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_ents* ents)
+static long load_signature(int pid, char path[CSOPS_MAX_PATH], uint8_t** sig, uint32_t* size, struct sim_ents* ents)
 {
-	char path[1024];
-	uint64_t fullLength = 0;
 	uint32_t hdr[8];
 	long long slice = 0;
 	int fd, rv;
@@ -95,7 +96,7 @@ static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_en
 	memset(ents, 0, sizeof(*ents));
 	ents->fd = -1;
 
-	rv = dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength);
+	rv = executable_path(pid, path, CSOPS_MAX_PATH);
 	if (rv != 0)
 		return rv < 0 ? -ESRCH : -rv;
 
@@ -349,8 +350,9 @@ static uint32_t status_for(int pid)
 	uint32_t sigsize = 0, cdlen = 0, flags;
 	struct sim_ents ents;
 	const uint8_t* cd;
+	char path[CSOPS_MAX_PATH];
 
-	long lr = load_signature(pid, &sig, &sigsize, &ents);
+	long lr = load_signature(pid, path, &sig, &sigsize, &ents);
 	if (lr < 0 || sig == NULL)
 	{
 		/*
@@ -360,10 +362,8 @@ static uint32_t status_for(int pid)
 		 * validated, platform binary). RunningBoard strips restricted entitlements of
 		 * anything else, and SpringBoard could not launch WidgetRenderer_Default.
 		 */
-		char path[1024];
-		uint64_t full = 0;
 		flags = CS_VALID | CS_SIGNED; // unsigned: what Darling always reported
-		if (lr >= 0 && dserver_rpc_get_executable_path(pid, path, sizeof(path), &full) == 0 && in_runtime_root(path))
+		if (lr >= 0 && in_runtime_root(path))
 		{
 			flags |= CSF_KILL | CSF_DYLD_PLATFORM | CSF_PLATFORM_BINARY;
 			if (ents.fd >= 0)
@@ -376,12 +376,10 @@ static uint32_t status_for(int pid)
 
 	flags = CS_VALID | CS_SIGNED | CSF_KILL | CSF_DYLD_PLATFORM;
 	cd = find_slot(sig, sigsize, CSSLOT_CODEDIRECTORY, &cdlen);
-	char rpath[1024];
-	uint64_t rfull = 0;
 	// x86Sim: simulator runtime binaries are ad-hoc signed without the platform field, yet run as
 	// platform binaries on a Mac (see the unsigned case above)
 	if ((cd != NULL && cdlen > 38 && cd[38] != 0) // CS_CodeDirectory.platform
-		|| (dserver_rpc_get_executable_path(pid, rpath, sizeof(rpath), &rfull) == 0 && in_runtime_root(rpath)))
+		|| in_runtime_root(path))
 		// x86Sim: not CS_PLATFORM_PATH (a real simulator's SpringBoard has only "platform binary",
 		// launchctl procinfo): RunningBoard strips restricted entitlements (primitiveattribute, ...)
 		// unless (status & (PLATFORM_PATH|PLATFORM_BINARY|VALID)) == PLATFORM_BINARY|VALID, so
@@ -426,7 +424,8 @@ long sys_csops(int pid, unsigned int ops, void* useraddr, size_t usersize) {
 	}
 
 	struct sim_ents ents;
-	ret = load_signature(pid, &sig, &sigsize, &ents);
+	char path[CSOPS_MAX_PATH];
+	ret = load_signature(pid, path, &sig, &sigsize, &ents);
 	if (ents.fd >= 0 && (ops == CS_OPS_ENTITLEMENTS_BLOB || ops == CS_OPS_DER_ENTITLEMENTS_BLOB))
 	{
 		int which = ops == CS_OPS_DER_ENTITLEMENTS_BLOB;

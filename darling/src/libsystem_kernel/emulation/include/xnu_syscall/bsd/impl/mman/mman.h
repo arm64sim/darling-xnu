@@ -25,6 +25,7 @@ void __darling_maxprot_forget(unsigned long addr, unsigned long len);
 void __darling_maxprot_record(unsigned long addr, unsigned long len, int max);
 int __darling_maxprot_lower(unsigned long addr, unsigned long len, int new_max);
 void __darling_maxprot_clamp_current(unsigned long addr, unsigned long len, int max);
+int __darling_next_mapping(int fd, unsigned long at, unsigned long* start, unsigned long* end, int* prot);
 void __darling_maxprot_after_fork(void);
 
 #endif // LINUX_MMAN_H

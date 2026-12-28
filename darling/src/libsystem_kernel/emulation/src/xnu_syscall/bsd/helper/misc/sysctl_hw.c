@@ -44,7 +44,8 @@ enum {
  * Core ML compiled models "for platform intel" (E5), whose BNNS path an arm64 runtime doesn't have, and Spotlight's
  * query parser couldn't load its model in time (a nil token: Spotlight crashed on typing). The features are an M1's
  * (the Mac mini these runtimes are compared with, Macmini9,1) limited to what the JIT executes (dynarmic + the
- * fallback: LSE/LSE2, LRCPC, FP16, JSCVT, CRC32, AES/SHA1/SHA256/PMULL); the rest read 0, as on a CPU without them.
+ * fallback: LSE/LSE2, LRCPC, FP16, JSCVT, CRC32, AES/SHA1/SHA256/PMULL, DotProd, SHA3, SHA512); the rest read 0, as on
+ * a CPU without them (RDM and FHM: the JIT has no SQRDMLAH or FMLAL).
  * Other processes keep the host's identity and get no hw.optional (Darling never had it).
  */
 #ifndef VARIANT_DYLD
@@ -77,14 +78,14 @@ static const struct known_sysctl sysctls_hw_optional_arm[] = {
 	{ .oid = 11, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SHA1", .handler = handle_optional_one },
 	{ .oid = 12, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SHA256", .handler = handle_optional_one },
 	{ .oid = 13, .type = CTLTYPE_INT, .exttype = "I", .name = "FP_SyncExceptions", .handler = handle_optional_zero },
-	{ .oid = 14, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_DotProd", .handler = handle_optional_zero },
+	{ .oid = 14, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_DotProd", .handler = handle_optional_one },
 	{ .oid = 15, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_FHM", .handler = handle_optional_zero },
 	{ .oid = 16, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_BF16", .handler = handle_optional_zero },
 	{ .oid = 17, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_I8MM", .handler = handle_optional_zero },
 	{ .oid = 18, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SME", .handler = handle_optional_zero },
 	{ .oid = 19, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SME2", .handler = handle_optional_zero },
-	{ .oid = 20, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SHA3", .handler = handle_optional_zero },
-	{ .oid = 21, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SHA512", .handler = handle_optional_zero },
+	{ .oid = 20, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SHA3", .handler = handle_optional_one },
+	{ .oid = 21, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_SHA512", .handler = handle_optional_one },
 	{ .oid = 22, .type = CTLTYPE_INT, .exttype = "I", .name = "FEAT_RDM", .handler = handle_optional_zero },
 	{ .oid = -1 }
 };
@@ -97,8 +98,8 @@ static const struct known_sysctl sysctls_hw_optional[] = {
 	{ .oid = 6, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_crc32", .handler = handle_optional_one },
 	{ .oid = 7, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_1_atomics", .handler = handle_optional_one },
 	{ .oid = 8, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_2_fhm", .handler = handle_optional_zero },
-	{ .oid = 9, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_2_sha3", .handler = handle_optional_zero },
-	{ .oid = 10, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_2_sha512", .handler = handle_optional_zero },
+	{ .oid = 9, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_2_sha3", .handler = handle_optional_one },
+	{ .oid = 10, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_2_sha512", .handler = handle_optional_one },
 	{ .oid = 11, .type = CTLTYPE_INT, .exttype = "I", .name = "armv8_3_compnum", .handler = handle_optional_zero },
 	{ .oid = 12, .type = CTLTYPE_INT, .exttype = "I", .name = "ucnormal_mem", .handler = handle_optional_one },
 	{ .oid = 13, .type = CTLTYPE_INT, .exttype = "I", .name = "amx_version", .handler = handle_optional_zero },
@@ -321,7 +322,11 @@ sysctl_handler(handle_cpufrequency)
 sysctl_handler(handle_cpu64bitcapable)
 {
 	sysctl_handle_size(sizeof(int));
+#if defined(__ppc__)
+	*((int*) old) = 0; // the emulated processors are 32-bit ones
+#else
 	*((int*) old) = 1; // Darling only supports 64-bit CPUs
+#endif
 	return 0;
 }
 

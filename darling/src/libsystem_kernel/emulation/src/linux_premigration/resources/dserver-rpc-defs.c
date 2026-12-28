@@ -7,6 +7,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
+#include <darling/emulation/linux_premigration/ext/sys/linux_time.h>
 
 #include <darlingserver/rpc.h>
 
@@ -17,10 +18,27 @@
 #endif
 
 #ifndef DSERVER_RPC_SPIN_DEFAULT
-	#define DSERVER_RPC_SPIN_DEFAULT 24
+	#define DSERVER_RPC_SPIN_DEFAULT DSERVER_RPC_SPIN_ADAPTIVE
 #endif
 
 int __dserver_rpc_spin = DSERVER_RPC_SPIN_DEFAULT;
+
+struct dserver_rpc_spin_state __dserver_rpc_spin_states[DSERVER_RPC_SPIN_SLOTS];
+
+// Only through the vDSO: a system call here would cost about as much as the look it decides about. Before
+// mach_driver_init() has found the vDSO, and on architectures without one, an adaptive thread therefore never looks.
+_Bool dserver_rpc_spin_now_us(unsigned int* now) {
+	struct timespec ts;
+	if (__darling_vdso_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+	*now = (unsigned int)ts.tv_sec * 1000000u + (unsigned int)(ts.tv_nsec / 1000);
+	return 1;
+}
+
+#ifndef VARIANT_DYLD
+VISIBLE void (*__darling_server_mapped)(uint64_t address, uint64_t length);
+#endif
 
 #ifdef LINUX_ABI_GUEST_BIG_ENDIAN
 
@@ -120,7 +138,8 @@ long __dserver_rpc_guest_recvmsg(int socket, struct bsd_msghdr* message, int fla
 
 #endif // LINUX_ABI_GUEST_BIG_ENDIAN
 
-// DARLING_RPC_SPIN=<n> (0 to 4096) sets __dserver_rpc_spin for the program (read once, at libsystem_kernel's start)
+// DARLING_RPC_SPIN=<n> (0 to 4096) sets __dserver_rpc_spin for the program: that many looks on every call (read once,
+// at libsystem_kernel's start)
 void dserver_rpc_spin_init(const char* envp[]) {
 	static const char setting[] = "DARLING_RPC_SPIN=";
 
@@ -147,7 +166,8 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
 			.tid = dserver_rpc_hooks_get_tid(),
 			.number = dserver_callnum_push_reply,
 		},
-		.reply = reply->msg_iov->iov_base,
+		// through uintptr_t: GCC sign-extends a 32-bit pointer converted to a 64-bit integer (ppc)
+		.reply = (uintptr_t)reply->msg_iov->iov_base,
 		.reply_size = size,
 	};
 	dserver_rpc_hooks_iovec_t call_data = {
@@ -227,3 +247,83 @@ void __dserver_rpc_hooks_printf(const char* format, ...) {
 #endif
 	va_end(args);
 }
+
+#ifdef DSERVER_RPC_VOUCHER_WITH_NEXT_CALL
+#include <darlingserver/rpc.h>
+
+// The vouchers that wait for their thread's next call: thread id << 32 | name, or 0. They are not in the threads' TSD: a thread
+// makes calls before it has one (it starts with its creator's) and after its joiner can have freed it.
+#define WAITING_VOUCHERS 512
+static uint64_t waiting_vouchers[WAITING_VOUCHERS];
+bool __dserver_rpc_vouchers_wait;
+
+static uint64_t* waiting_voucher(uint32_t tid)
+{
+	return &waiting_vouchers[tid % WAITING_VOUCHERS];
+}
+
+bool dserver_rpc_voucher_with_next_call(uint32_t voucher)
+{
+	const uint32_t tid = dserver_rpc_hooks_get_tid();
+	uint64_t* const place = waiting_voucher(tid);
+	uint64_t was = __atomic_load_n(place, __ATOMIC_RELAXED);
+
+	do {
+		if (was != 0 && was >> 32 != tid) {
+			return false;
+		}
+	} while (!__atomic_compare_exchange_n(place, &was, (uint64_t)tid << 32 | voucher, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	__atomic_store_n(&__dserver_rpc_vouchers_wait, true, __ATOMIC_RELAXED);
+	return true;
+}
+
+void dserver_rpc_voucher_forget(void)
+{
+	if (__atomic_load_n(&__dserver_rpc_vouchers_wait, __ATOMIC_RELAXED)) {
+		const uint32_t tid = dserver_rpc_hooks_get_tid();
+		uint64_t* const place = waiting_voucher(tid);
+		if (__atomic_load_n(place, __ATOMIC_RELAXED) >> 32 == tid) {
+			__atomic_store_n(place, 0, __ATOMIC_RELAXED);
+		}
+	}
+}
+
+void dserver_rpc_voucher_postfork_child(void)
+{
+	if (__dserver_rpc_vouchers_wait) {
+		for (int i = 0; i < WAITING_VOUCHERS; i++) {
+			waiting_vouchers[i] = 0;
+		}
+		__dserver_rpc_vouchers_wait = false;
+	}
+}
+
+long int __dserver_rpc_hooks_send_with_voucher(int socket, const dserver_rpc_hooks_msghdr_t* message)
+{
+	dserver_rpc_callhdr_t* const call = message->msg_iov->iov_base;
+	if (message->msg_iovlen != 1 || call->number == dserver_callnum_s2c || call->number == dserver_callnum_push_reply ||
+			(call->number & DSERVER_CALL_UNMANAGED_FLAG) != 0) {
+		return dserver_rpc_hooks_send_connected(socket, message);
+	}
+	uint64_t* const place = waiting_voucher(call->tid);
+	uint64_t waiting = __atomic_load_n(place, __ATOMIC_RELAXED);
+	if (waiting == 0 || waiting >> 32 != (uint32_t)call->tid) {
+		return dserver_rpc_hooks_send_connected(socket, message);
+	}
+
+	uint32_t voucher = (uint32_t)waiting;
+	dserver_rpc_hooks_iovec_t parts[2] = { *message->msg_iov, { .iov_base = &voucher, .iov_len = sizeof(voucher) } };
+	dserver_rpc_hooks_msghdr_t both = *message;
+	both.msg_iov = parts;
+	both.msg_iovlen = 2;
+	call->number |= DSERVER_CALL_SELF_VOUCHER_FLAG;
+	long int sent = dserver_rpc_hooks_send_connected(socket, &both);
+	call->number &= ~DSERVER_CALL_SELF_VOUCHER_FLAG;
+	if (sent < 0) {
+		return sent;
+	}
+	// (not one that a signal handler has set meanwhile)
+	__atomic_compare_exchange_n(place, &waiting, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+	return sent - (long int)sizeof(voucher);
+}
+#endif

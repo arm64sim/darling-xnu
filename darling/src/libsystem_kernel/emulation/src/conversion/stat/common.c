@@ -88,6 +88,7 @@ static void stat_caller_owner(unsigned int* uid, unsigned int* gid)
 
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 {
+	__builtin_memset(stat, 0, sizeof(*stat));
 	stat->st_dev = lstat->st_dev;
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
@@ -106,11 +107,11 @@ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 	stat->st_mtimespec.tv_nsec = lstat->st_mtime_nsec;
 	stat->st_ctimespec.tv_sec = lstat->st_ctime;
 	stat->st_ctimespec.tv_nsec = lstat->st_ctime_nsec;
-	stat->st_flags = 0;
 }
 
 void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 {
+	__builtin_memset(stat, 0, sizeof(*stat));
 	stat->st_dev = lstat->st_dev;
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
@@ -129,13 +130,12 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mtimespec.tv_nsec = lstat->st_mtime_nsec;
 	stat->st_ctimespec.tv_sec = lstat->st_ctime;
 	stat->st_ctimespec.tv_nsec = lstat->st_ctime_nsec;
-	// x86Sim: was left uninitialized (stack garbage in getattrlist's ATTR_CMN_CRTIME/ADDEDTIME); Linux
-	// stat has no birth time, so use the earlier of mtime and ctime
+	// x86Sim: Linux stat has no birth time, so use the earlier of mtime and ctime (getattrlist's
+	// ATTR_CMN_CRTIME/ADDEDTIME)
 	if (lstat->st_mtime < lstat->st_ctime || (lstat->st_mtime == lstat->st_ctime && lstat->st_mtime_nsec < lstat->st_ctime_nsec))
 		stat->st_birthtimespec = stat->st_mtimespec;
 	else
 		stat->st_birthtimespec = stat->st_ctimespec;
-	stat->st_flags = 0;
 }
 
 // x86Sim: Linux ST_* mount flags to BSD MNT_* (they were copied unconverted: Linux's ST_VALID read as MNT_UNION,

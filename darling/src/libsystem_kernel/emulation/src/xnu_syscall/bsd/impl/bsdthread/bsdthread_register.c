@@ -1,9 +1,16 @@
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
 
 #include <sys/errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <pthread/tsd_private.h>
-#include <darling/emulation/common/tsd.h>
+#include <mach/thread_policy_private.h>
+
+// the encoding of pthread_priority_t, which is shared between libpthread and the kernel
+#define PRIVATE 1
+#define __PTHREAD_EXPOSE_INTERNALS__ 1
+#include <pthread/priority_private.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/tsd.h>
@@ -74,24 +81,21 @@ extern bool darling_foreign_libsystem(void);
 #endif
 
 long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
-		const struct _pthread_registration_data* pth_regdata,
+		struct _pthread_registration_data* pth_regdata,
 		unsigned long pth_regdata_len, unsigned long long dpq_offset)
 {
 	pthread_obj_size = pthsize;
 	pthread_entry_point = (bsdthread_entry_t) thread_start;
 	wqueue_entry_point = (bsdwqthread_entry_t) wqthread;
-	g_pth_regdata = *pth_regdata;
 
-	// x86Sim: as XNU's bsdthread_register: the kernel copies the main thread's QoS out into the registration data
-	// (the thread's requested QoS, THREAD_QOS_LEGACY = QOS_CLASS_DEFAULT when none was requested), and libpthread
-	// keeps it as qos_class_main(). Darling left it 0 (QOS_CLASS_UNSPECIFIED), so +[BSServiceQuality main]
-	// (BoardServices) hit its "invalid QoS class" assertion: mobiletimerd (AlarmKit) trapped at every start and apps'
-	// AlarmManager.requestAuthorization() never answered. Encoding: _pthread_priority_make_from_thread_qos(4, 0, 0).
-	if (pth_regdata_len >= __builtin_offsetof(struct _pthread_registration_data, main_qos) + sizeof(uint64_t)) {
-		const uint64_t legacy_qos_pp = (1ull << (8 + 4 - 1)) | 0xff;
-		((struct _pthread_registration_data*)pth_regdata)->main_qos = legacy_qos_pp;
-		g_pth_regdata.main_qos = legacy_qos_pp;
-	}
+	// Answer with the QoS the main thread starts with: libpthread reports it as qos_class_main() and gives it to
+	// the main thread. On macOS, qos_class_main() of a process is QOS_CLASS_DEFAULT (the legacy class), never
+	// QOS_CLASS_UNSPECIFIED, and code that builds on it rejects an unspecified class (x86Sim: +[BSServiceQuality main]
+	// asserted on it, so mobiletimerd trapped at every start and AlarmManager.requestAuthorization() never answered).
+	if (pth_regdata_len >= offsetof(struct _pthread_registration_data, main_qos) + sizeof(pth_regdata->main_qos))
+		pth_regdata->main_qos = _pthread_priority_make_from_thread_qos(THREAD_QOS_LEGACY, 0, 0);
+
+	g_pth_regdata = *pth_regdata;
 
 	set_thread_handles(_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF));
 
@@ -117,6 +121,7 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
 		void* funarg, unsigned long stack_addr, unsigned int flags)
 {
+	dserver_rpc_voucher_forget(); // of an earlier thread with this id
 	sigexc_thread_setup();
 
 	set_thread_handles((uintptr_t) self);
@@ -210,6 +215,7 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 {
 	uintptr_t sp;
 
+	dserver_rpc_voucher_forget(); // of an earlier thread with this id
 	sigexc_thread_setup();
 	// x86Sim: remember where this thread entered _start_wqthread, so a reused thread can
 	// re-enter on the same (empty) stack, see wqueue_entry_point_asm_jump_entry_stack

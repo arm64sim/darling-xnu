@@ -22,6 +22,7 @@
 #include <sys/errno.h>
 
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/process_facts.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
@@ -42,6 +43,12 @@ int __darling_sandbox_is_applied(int32_t pid, bool* applied) {
 	// darlingserver takes 0 to mean the caller; here it is the kernel, which is no process of ours
 	if (pid <= 0)
 		return ESRCH;
+
+	uint32_t flags;
+	if (process_darling_flags(pid, &flags)) {
+		*applied = (flags & DSERVER_CS_SANDBOXED) != 0;
+		return 0;
+	}
 
 	error = to_bsd_error(dserver_rpc_cs_get_state(pid, &state, sizeof(state)));
 	if (error == 0)

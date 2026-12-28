@@ -19,7 +19,6 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/exit.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup2.h>
@@ -83,7 +82,6 @@ static void close_fileport_fds(const int* fds, size_t count)
 static long wait_for_stop_at_start(int pid)
 {
 	struct { long tv_sec; long tv_nsec; } ms = { 0, 1000000 };
-	bool flag_seen = false;
 	long ret = -ETIMEDOUT;
 
 	for (int i = 0; i < START_SUSPENDED_WAIT_MS; i++)
@@ -99,27 +97,19 @@ static long wait_for_stop_at_start(int pid)
 			break;
 		}
 		if (stopped)
-		{
-			int exit_code;
-			char state = tracee_proc_state(pid, &exit_code);
-
-			if (state == 'T' || state == 't' || state == 'Z' || state == 0)
-				return 0;
-			flag_seen = true;
-		}
-		else if (flag_seen)
-		{
 			return 0;
-		}
-		else
-		{
-			// stopped and resumed between two polls: the flag is gone and the state is not T, but Linux still has the
-			// "continued" event unless another waiter of the caller took it
-			siginfo_t si = { 0 };
 
-			if (sys_waitid_nocancel(1 /* P_PID */, pid, &si, BSD_WNOHANG | BSD_WCONTINUED | BSD_WNOWAIT) >= 0 && si.si_pid == pid)
-				return 0;
-		}
+		// stopped and resumed between two polls: the flag is gone, but the "continued" event is still there unless
+		// another waiter of the caller took it
+		siginfo_t si = { 0 };
+		if (sys_waitid_nocancel(1 /* P_PID */, pid, &si, BSD_WNOHANG | BSD_WCONTINUED | BSD_WNOWAIT) >= 0 && si.si_pid == pid)
+			return 0;
+
+		int exit_code;
+		char state = tracee_proc_state(pid, &exit_code);
+		if (state == 'Z' || state == 'X')
+			return 0; // died before it got there: its exit reports the rest
+
 		LINUX_SYSCALL(__NR_nanosleep, &ms, NULL);
 	}
 
@@ -667,7 +657,8 @@ fail:
 		else
 		{
 			sys_write_nocancel(pipe[1], &ret, sizeof(ret));
-			sys_exit(127);
+			// not sys_exit(): it runs the exit handlers of the host libraries, and the parent waits for this child
+			LINUX_SYSCALL1(__NR_exit_group, 127);
 			__builtin_unreachable();
 		}
 	}
@@ -694,9 +685,20 @@ fail:
 		if (pid != NULL)
 			*pid = my_pid;
 
-		if (sys_read_nocancel(pipe[0], &ret, sizeof(ret)) != sizeof(ret))
+		// nothing but execve() closing the pipe, or the error of a child that is exiting
+		long bytes;
+		do {
+			bytes = sys_read_nocancel(pipe[0], &ret, sizeof(ret));
+		} while (bytes == -EINTR);
+		if (bytes != sizeof(ret))
 			ret = 0;
 		close_internal(pipe[0]);
+
+		// As in XNU, a spawn that fails in the child leaves none to wait for, and *pid keeps its pid.
+		if (ret != 0) {
+			while (sys_wait4_nocancel(my_pid, NULL, 0, NULL) == -EINTR)
+				;
+		}
 
 		if (ret == 0 && desc && desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_START_SUSPENDED))
 		{

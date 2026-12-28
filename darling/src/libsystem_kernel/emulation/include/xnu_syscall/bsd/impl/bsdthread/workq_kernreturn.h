@@ -8,6 +8,10 @@
 // Darling specific
 #define WQOPS_QUEUE_REQTHREAD_FOR_KEVENT  0x100020
 
+// x86Sim: XNU's limits (see workq_kernreturn.c); kern.wq_max_threads and kern.wq_max_constrained_threads report them
+#define WQ_MAX_THREADS 512
+#define WQ_MAX_CONSTRAINED 64
+
 struct wq_kevent_data
 {
 	struct kevent_qos_s* events;

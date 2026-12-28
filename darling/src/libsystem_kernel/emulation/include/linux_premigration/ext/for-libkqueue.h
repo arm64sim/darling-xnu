@@ -20,6 +20,11 @@ int _dup_4libkqueue(int fd);
 VISIBLE
 int _internal_fd_4libkqueue(int fd);
 
+// How many signal handlers of the program have run on this thread: a wait that a signal ended goes on if none did (the
+// signal was one of Darling's own), and returns EINTR otherwise.
+VISIBLE
+unsigned long _signal_handlers_run_4libkqueue(void);
+
 // x86Sim: from willi/darling-xnu#8 (EVFILT_SOCK)
 // EVFILT_SOCK (libkqueue's src/linux/socket.c) and the socket filters' error reports: a socket as XNU's
 // filt_sockev_common sees it, derived from the Linux socket (sostate.h).
@@ -86,5 +91,16 @@ int _signal_watch_4libkqueue(int signum, int eventfd);
 
 VISIBLE
 void _signal_unwatch_4libkqueue(int signum, int eventfd);
+
+// A watcher read `count` pending deliveries of the signal from its signalfd,
+// which takes them from everybody else: counts them on the eventfds of the
+// signal's other watchers. own_eventfd is the reader's (-1 for none).
+VISIBLE
+void _signal_taken_4libkqueue(int signum, int own_eventfd, int count);
+
+// Whether this side of a stream socket can no longer send (EVFILT_WRITE's
+// EV_EOF). Sends nothing. Returns 0 for other descriptors and when unsure.
+VISIBLE
+int _socket_write_closed_4libkqueue(int fd);
 
 #endif // _DARLING_EMULATION_FOR_LIBKQUEUE_H_

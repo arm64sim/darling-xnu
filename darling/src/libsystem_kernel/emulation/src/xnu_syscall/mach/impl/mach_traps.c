@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <mach/mach_init.h>
 #include <mach/vm_page_size.h>
@@ -20,6 +21,7 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/mman/duct_mman.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_lazy_set.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_msg_order.h>
@@ -86,17 +88,32 @@ mach_msg_return_t mach_msg_trap_impl(
 struct ool_free_range { uint64_t start, end; };
 
 // the page ranges of the message's out-of-line buffers with `deallocate` set; 0: none, -1: leave them to the server
-// (a layout this does not walk, or too many)
+// (a layout this does not walk, too many, or a message that can't be read: then the server's copyin fails too, and
+// the caller gets MACH_SEND_INVALID_DATA instead of a fault here)
 static int ool_free_collect(const mach_msg_header_t* msg, mach_msg_size_t send_size, struct ool_free_range* out)
 {
 #ifdef __LP64__
-	if (msg == NULL || !(msg->msgh_bits & MACH_MSGH_BITS_COMPLEX))
-		return 0;
-	if (send_size < sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t))
+	// the header and as many descriptors as are looked at
+	struct
+	{
+		mach_msg_header_t header;
+		mach_msg_body_t body;
+		uint8_t descriptors[(OOL_FREE_MAX + 1) * 16];
+	} copy;
+	if (send_size < offsetof(__typeof__(copy), descriptors) + 12)
+		return 0; // no room for a descriptor
+	const unsigned long wanted = send_size < sizeof(copy) ? send_size : sizeof(copy);
+	struct { void* base; unsigned long length; } local = { &copy, wanted }, remote = { (void*) msg, wanted };
+	const long length = LINUX_SYSCALL(__NR_process_vm_readv, LINUX_SYSCALL0(__NR_getpid), &local, 1, &remote, 1, 0);
+	if (length < (long) sizeof(copy.header))
 		return -1;
-	const mach_msg_body_t* body = (const mach_msg_body_t*) (msg + 1);
-	const uint8_t* d = (const uint8_t*) (body + 1);
-	const uint8_t* end = (const uint8_t*) msg + send_size;
+	if (!(copy.header.msgh_bits & MACH_MSGH_BITS_COMPLEX))
+		return 0;
+	if (length < (long) offsetof(__typeof__(copy), descriptors))
+		return -1;
+	const mach_msg_body_t* body = &copy.body;
+	const uint8_t* d = copy.descriptors;
+	const uint8_t* end = (const uint8_t*) &copy + length;
 	int n = 0;
 	for (mach_msg_size_t i = 0; i < body->msgh_descriptor_count; i++)
 	{
@@ -129,7 +146,7 @@ static int ool_free_collect(const mach_msg_header_t* msg, mach_msg_size_t send_s
 #endif
 }
 
-mach_msg_return_t mach_msg_overwrite_aux_trap_impl(
+static mach_msg_return_t mach_msg_overwrite_aux(
 				mach_msg_header_t *msg,
 				mach_msg_option_t option,
 				mach_msg_size_t send_size,
@@ -142,6 +159,8 @@ mach_msg_return_t mach_msg_overwrite_aux_trap_impl(
 {
 	int code;
 	mach_msg_return_t result;
+	struct darling_mach_msg_auxiliary receive_auxiliary;
+	bool held = false;
 
 	// simple messages to this task's own ports in shared-queue mode
 	if (!auxiliary && mach_sq_msg(msg, option, send_size, rcv_size, rcv_name, timeout, rcv_msg, &result))
@@ -158,6 +177,8 @@ retry:
 #endif
 
 		mach_msg_option_t rpc_options = nool > 0 ? (option | DSERVER_MACH_SEND_CLIENT_FREES_OOL) : option;
+		if (held)
+			rpc_options |= DSERVER_MACH_RCV_HELD;
 		if (auxiliary) {
 			code = dserver_rpc_mach_msg_overwrite_aux(msg, rpc_options, send_size, rcv_size, rcv_name, timeout, notify,
 				rcv_msg, auxiliary->send, auxiliary->send_size, auxiliary->receive, auxiliary->receive_size,
@@ -172,14 +193,22 @@ retry:
 		{
 			mach_msg_header_t* const rcv_buffer = rcv_msg ? rcv_msg : msg;
 			const mach_msg_return_t mr = (code >= 0) ? (code & ~DSERVER_MACH_MSG_OOL_COPIED_IN) : MACH_MSG_SUCCESS;
-			const bool received = (option & MACH_RCV_MSG) && code >= 0 && mr == MACH_MSG_SUCCESS;
-			const bool too_large = (option & MACH_RCV_MSG) && (option & MACH_RCV_LARGE) && code >= 0 && mr == MACH_RCV_TOO_LARGE;
+			const mach_msg_return_t mr_base = mr & ~MACH_MSG_MASK;
+			const bool received = (option & MACH_RCV_MSG) && code >= 0 && (
+				mr_base == MACH_MSG_SUCCESS ||
+				mr_base == MACH_RCV_HEADER_ERROR ||
+				mr_base == MACH_RCV_BODY_ERROR ||
+				(mr_base == MACH_RCV_TOO_LARGE && !(option & MACH_RCV_LARGE)));
+			const bool too_large = (option & MACH_RCV_MSG) && (option & MACH_RCV_LARGE) && code >= 0 && mr_base == MACH_RCV_TOO_LARGE;
+			const bool sent = code == -DSERVER_RPC_RESTART_RECEIVE || (code >= 0 &&
+				((code & DSERVER_MACH_MSG_OOL_COPIED_IN) || mr_base == MACH_MSG_SUCCESS ||
+				(mr_base & 0x10004000u) == 0x10004000u));
 			if ((option & MACH_SEND_MSG) && !((received || too_large) && rcv_buffer == msg))
-				mach_msg_order_unsend(msg, send_size);
+				mach_msg_order_unsend(msg, send_size, sent);
 			if (received)
 				mach_msg_order_received(rcv_buffer, rcv_size);
 			else if (too_large)
-				mach_msg_order_header(rcv_buffer);
+				mach_msg_order_header(rcv_buffer, rcv_size, (option & MACH_RCV_LARGE_IDENTITY) != 0);
 			if (auxiliary && auxiliary->receive_size && (option & MACH_RCV_MSG) &&
 			    (received || mr == MACH_RCV_TOO_LARGE)) {
 				uint32_t header[2];
@@ -192,7 +221,8 @@ retry:
 #endif
 
 		// copied in (a send's restart only comes after its copyin): XNU has removed the memory by now
-		if (nool > 0 && ((code >= 0 && (code & DSERVER_MACH_MSG_OOL_COPIED_IN)) || code == -DSERVER_RPC_RESTART))
+		if (nool > 0 && ((code >= 0 && (code & DSERVER_MACH_MSG_OOL_COPIED_IN)) || code == -DSERVER_RPC_RESTART ||
+			code == -DSERVER_RPC_RESTART_RECEIVE))
 		{
 			for (int i = 0; i < nool; i++)
 				sys_munmap((void*) (uintptr_t) ool[i].start, ool[i].end - ool[i].start);
@@ -208,6 +238,20 @@ retry:
 			// the signal has been handled by now, so send it again. the caller never sees this, whatever its options.
 			goto retry;
 		}
+		if (code == -DSERVER_RPC_RESTART_RECEIVE) {
+			// the signal arrived while the server mapped the out-of-line memory of the message received. it holds that
+			// message for this thread; make the receive again, without the send, which is done.
+			held = true;
+			option &= ~MACH_SEND_MSG;
+			send_size = 0;
+			if (auxiliary) {
+				receive_auxiliary = *auxiliary;
+				receive_auxiliary.send = NULL;
+				receive_auxiliary.send_size = 0;
+				auxiliary = &receive_auxiliary;
+			}
+			goto retry;
+		}
 		if (code == -LINUX_EINTR) {
 			// when the RPC call returns EINTR, it means we didn't manage to send the RPC message to the server;
 			// when the RPC receive operation receives EINTR, it retries the call, meaning we should never see EINTR from an RPC receive.
@@ -217,7 +261,7 @@ retry:
 			// if they want receive interrupts, we tell them. otherwise, we retry the call.
 			if ((option & MACH_SEND_MSG) != 0 && (option & MACH_SEND_INTERRUPT) != 0) {
 				return MACH_SEND_INTERRUPTED;
-			} else if ((option & MACH_RCV_MSG) != 0 && (option & MACH_RCV_INTERRUPT) != 0) {
+			} else if ((option & MACH_RCV_MSG) != 0 && (option & MACH_RCV_INTERRUPT) != 0 && !held) {
 				return MACH_RCV_INTERRUPTED;
 			} else {
 				goto retry;
@@ -228,6 +272,30 @@ retry:
 	}
 
 	return code;
+}
+
+// Every message of the task passes here: mach_msg(), mach_msg_overwrite(), mach_msg2() and the traps themselves.
+mach_msg_return_t mach_msg_overwrite_aux_trap_impl(
+				mach_msg_header_t *msg,
+				mach_msg_option_t option,
+				mach_msg_size_t send_size,
+				mach_msg_size_t rcv_size,
+				mach_port_name_t rcv_name,
+				mach_msg_timeout_t timeout,
+				mach_port_name_t notify,
+				mach_msg_header_t *rcv_msg,
+				const struct darling_mach_msg_auxiliary *auxiliary)
+{
+	if (option & MACH_SEND_MSG)
+		mach_lazy_set_send(msg, send_size);
+	if (!(option & MACH_RCV_MSG))
+		return mach_msg_overwrite_aux(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, auxiliary);
+
+	mach_lazy_set_receive_begin(rcv_name);
+	mach_msg_return_t result = mach_msg_overwrite_aux(msg, option, send_size, rcv_size, rcv_name, timeout, notify,
+		rcv_msg, auxiliary);
+	mach_lazy_set_receive_end(rcv_name);
+	return result;
 }
 
 mach_msg_return_t mach_msg_overwrite_trap_impl(mach_msg_header_t *msg, mach_msg_option_t option,
@@ -535,32 +603,27 @@ kern_return_t _kernelrpc_mach_vm_deallocate_trap_impl(
 	}
 }
 
-// x86Sim: purgeable memory. Darling never purges anything (VM_FLAGS_PURGABLE allocations are
-// plain anonymous memory), so every object is and stays nonvolatile: SET_STATE succeeds and
-// reports the old state as VM_PURGABLE_NONVOLATILE ("not emptied"), GET_STATE reports it too.
-// The unimplemented trap failed with KERN_FAILURE; Apple's SQLite page cache (purgeableCache*,
-// vm_purgable_control on every chunk retain/unpin) then failed page fetches.
+// Purgeable memory is never purged here, so it always reports to be nonvolatile, with its contents in place. darlingserver
+// gives the same answer for the memory of other tasks.
 kern_return_t _kernelrpc_mach_vm_purgable_control_trap_impl(
 				mach_port_name_t target,
-				mach_vm_offset_t address,
-				int control,
+				mach_vm_address_t address,
+				vm_purgable_t control,
 				int* state
 )
 {
+	// libsyscall sends a message to the task then
 	if (target != 0 && target != mach_task_self())
 		return MACH_SEND_INVALID_DEST;
 
-	switch (control)
-	{
-		// Align 1: 2 is VM_PURGABLE_PURGE_ALL and 3 VM_PURGABLE_SET_STATE_FROM_KERNEL (osfmk/mach/vm_purgable.h); they
-		// were swapped. XNU's mach_vm_purgable_control (vm_user.c) refuses FROM_KERNEL from user space.
-		case 0: // VM_PURGABLE_SET_STATE
-		case 1: // VM_PURGABLE_GET_STATE
-			if (state == NULL)
+	switch (control) {
+		case VM_PURGABLE_SET_STATE:
+		case VM_PURGABLE_GET_STATE:
+			if (!state)
 				return KERN_INVALID_ARGUMENT;
-			*state = 0; // VM_PURGABLE_NONVOLATILE
+			*state = VM_PURGABLE_NONVOLATILE;
 			return KERN_SUCCESS;
-		case 2: // VM_PURGABLE_PURGE_ALL
+		case VM_PURGABLE_PURGE_ALL:
 			return KERN_SUCCESS;
 		default:
 			return KERN_INVALID_ARGUMENT;
@@ -569,6 +632,8 @@ kern_return_t _kernelrpc_mach_vm_purgable_control_trap_impl(
 
 // x86Sim (Align 1): set_maximum for _kernelrpc_mach_vm_protect_trap: each mapping of [start, end) (from
 // /proc/self/maps) gets its current protection & max. KERN_INVALID_ADDRESS if part of the range is unmapped (XNU).
+// The kernel is asked for one mapping at a time: CoreGraphics makes this call for every picture it wraps
+// (CGDataProviderCreateWithCopyOfData), and the text up to the range is thousands of lines in an app, 1.6 ms a call.
 static kern_return_t x86sim_protect_max(unsigned long start, unsigned long end, int max)
 {
 	struct simple_readline_buf rbuf;
@@ -577,8 +642,22 @@ static kern_return_t x86sim_protect_max(unsigned long start, unsigned long end, 
 	int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/maps", 0 /* O_RDONLY */);
 	if (fd < 0)
 		return KERN_SUCCESS; // can't look: leave it as is (never grant)
+	int found = 1;
+	while (covered < end)
+	{
+		unsigned long lo, hi;
+		int cur;
+		found = __darling_next_mapping(fd, covered, &lo, &hi, &cur);
+		if (found <= 0 || lo > covered)
+			break; // can't tell, or a hole
+		unsigned long b = hi < end ? hi : end;
+		if ((cur & max) != cur)
+			mprotect((void*)covered, b - covered, cur & max);
+		covered = b;
+	}
+	// an older kernel (before 6.11): the text, from where the loop above stopped
 	__simple_readline_init(&rbuf);
-	while (covered < end && __simple_readline(fd, &rbuf, line, sizeof(line)))
+	while (found < 0 && covered < end && __simple_readline(fd, &rbuf, line, sizeof(line)))
 	{
 		const char* p;
 		unsigned long lo = __simple_atoi16(line, &p);
@@ -633,6 +712,20 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 		return KERN_SUCCESS;
 	}
 
+	/* As in XNU's mach_vm_protect(), an empty range succeeds, a range that
+	 * wraps around is refused, and the change covers every page the range
+	 * touches: the start need not be page aligned (mprotect() refuses an
+	 * unaligned start with EINVAL). */
+	if (size == 0)
+		return KERN_SUCCESS;
+	if (address + size < address)
+		return KERN_INVALID_ARGUMENT;
+	const mach_vm_address_t page_mask = (mach_vm_address_t) vm_page_size - 1;
+	const mach_vm_address_t first_page = address & ~page_mask;
+	const mach_vm_address_t pages_end = (address + size + page_mask) & ~page_mask;
+	if (pages_end < first_page)
+		return KERN_INVALID_ARGUMENT;
+
 	/* VM_PROT_COPY asks for a private copy, so the range's maximum becomes
 	 * everything again and the new protection may exceed the old maximum. The
 	 * cap is dropped before the change (mprotect itself enforces the cap), but
@@ -665,14 +758,11 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 	// the maximum protection and lowers the current one to it (current &= new max): it never grants a right.
 	// set_maximum was ignored, so vm_protect(..., TRUE, VM_PROT_ALL) made read-only or guard pages writable.
 	// Without the maximum-protection table (DARLING_ENFORCE_MAX_PROTECTION unset, handled above when set), Linux has
-	// no maximum protection: each mapping in the range keeps (its protection & new_protection).
+	// no maximum protection: each mapping in the range keeps (its protection & new_protection). The pages are
+	// Linux's (TASK_PAGE_MASK); an empty or wrapping range was answered above.
 	{
 		unsigned long start = (unsigned long)address & ~TASK_PAGE_MASK;
 		unsigned long end = ((unsigned long)address + size + TASK_PAGE_MASK) & ~TASK_PAGE_MASK;
-		if (size == 0)
-			return KERN_SUCCESS;
-		if (end < start)
-			return KERN_INVALID_ARGUMENT;
 		if (set_maximum)
 			return x86sim_protect_max(start, end, prot);
 		ret = mprotect((void*)start, end - start, prot);
@@ -816,6 +906,7 @@ kern_return_t _kernelrpc_mach_port_destroy_trap_impl(
 				mach_port_name_t name
 )
 {
+	mach_lazy_set_forget(name);
 	int code = dserver_rpc_mach_port_destruct(target, name, 0, 0);
 
 	if (code < 0) {
@@ -848,6 +939,8 @@ kern_return_t _kernelrpc_mach_port_mod_refs_trap_impl(
 				mach_port_delta_t delta
 )
 {
+	if (right == MACH_PORT_RIGHT_RECEIVE || right == MACH_PORT_RIGHT_PORT_SET)
+		mach_lazy_set_forget(name);
 	int code = dserver_rpc_mach_port_mod_refs(target, name, right, delta);
 
 	if (code < 0) {
@@ -864,6 +957,7 @@ kern_return_t _kernelrpc_mach_port_move_member_trap_impl(
 				mach_port_name_t after
 )
 {
+	mach_lazy_set_forget(member);
 	int code = dserver_rpc_mach_port_move_member(target, member, after);
 
 	if (code < 0) {
@@ -897,12 +991,19 @@ kern_return_t _kernelrpc_mach_port_insert_member_trap_impl(
 				mach_port_name_t pset
 )
 {
+	const bool own = target == mach_task_self();
+	if (own && mach_lazy_set_insert(name, pset))
+		return KERN_SUCCESS;
+
 	int code = dserver_rpc_mach_port_insert_member(target, name, pset);
 
 	if (code < 0) {
 		__simple_printf("mach_port_insert_member failed (internally): %d\n", code);
 		__simple_abort();
 	}
+
+	if (own && code == KERN_SUCCESS)
+		mach_lazy_set_inserted(name, pset);
 
 	return code;
 }
@@ -913,12 +1014,19 @@ kern_return_t _kernelrpc_mach_port_extract_member_trap_impl(
 				mach_port_name_t pset
 )
 {
+	const bool own = target == mach_task_self();
+	if (own && mach_lazy_set_remove(name, pset))
+		return KERN_SUCCESS;
+
 	int code = dserver_rpc_mach_port_extract_member(target, name, pset);
 
 	if (code < 0) {
 		__simple_printf("mach_port_extract_member failed (internally): %d\n", code);
 		__simple_abort();
 	}
+
+	if (own && code == KERN_SUCCESS)
+		mach_lazy_set_removed(name, pset);
 
 	return code;
 }
@@ -951,6 +1059,7 @@ kern_return_t _kernelrpc_mach_port_destruct_trap_impl(
 				uint64_t guard
 )
 {
+	mach_lazy_set_forget(name);
 	int code = dserver_rpc_mach_port_destruct(target, name, srdelta, guard);
 
 	if (code < 0) {
@@ -1031,6 +1140,7 @@ kern_return_t _kernelrpc_mach_port_get_attributes_impl(
 	mach_msg_type_number_t* port_info_outCnt
 )
 {
+	mach_lazy_set_forget(name);
 	int code = dserver_rpc_mach_port_get_attributes(target, name, flavor, port_info_out, port_info_outCnt);
 
 #ifdef LINUX_ABI_GUEST_BIG_ENDIAN

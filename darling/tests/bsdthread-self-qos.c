@@ -5,8 +5,11 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // XNU bsd/pthread/bsdthread_private.h and workqueue_internal.h.
 enum { set_self = 0x100, set_qos = 1, set_voucher = 2 };
@@ -42,6 +45,20 @@ static int call_error(bsdthread_ctl ctl, uintptr_t priority, uintptr_t voucher, 
     return result == -1 ? errno : result;
 }
 
+// A new thread or a forked child is a new thread to the kernel: the QoS is applied there although this process (or
+// the thread that forked) has set the same one before. Twice, as an unchanged QoS may not reach the kernel.
+static void* starts_over(void* ctl)
+{
+    const uintptr_t initiated_minus_two = 0x10fd;
+    thread_t thread = mach_thread_self();
+    int ok = 1;
+    for (int i = 0; i < 2; i++)
+        ok &= call_error((bsdthread_ctl)ctl, initiated_minus_two, 0, set_qos) == 0 &&
+            expect_policy(thread, FALSE, THREAD_QOS_USER_INITIATED, -2);
+    mach_port_deallocate(mach_task_self(), thread);
+    return (void*)(intptr_t)ok;
+}
+
 int main(void)
 {
     bsdthread_ctl ctl = (bsdthread_ctl)dlsym(RTLD_DEFAULT, "__bsdthread_ctl");
@@ -63,11 +80,23 @@ int main(void)
     int voucher_only_failure = call_error(ctl, initiated_minus_two, non_voucher, set_qos | set_voucher);
     int initiated_read = expect_policy(thread, FALSE, THREAD_QOS_USER_INITIATED, -2);
     int both_invalid = call_error(ctl, 0, non_voucher, set_qos | set_voucher);
+    int same_thread = starts_over(ctl) != NULL;
+    pthread_t other;
+    void* new_thread = NULL;
+    if (pthread_create(&other, NULL, starts_over, ctl) != 0 || pthread_join(other, &new_thread) != 0)
+        return 2;
+    pid_t child = fork();
+    if (child == 0)
+        _exit(starts_over(ctl) == NULL);
+    int forked = -1;
+    waitpid(child, &forked, 0);
     mach_port_mod_refs(mach_task_self(), non_voucher, MACH_PORT_RIGHT_RECEIVE, -1);
     mach_port_deallocate(mach_task_self(), thread);
 
-    printf("utility=%d utility_read=%d default_read=%d invalid=%d unchanged=%d voucher_error=%d initiated_read=%d both_invalid=%d\n",
-        utility, utility_read, default_read, invalid, unchanged, voucher_only_failure, initiated_read, both_invalid);
+    printf("utility=%d utility_read=%d default_read=%d invalid=%d unchanged=%d voucher_error=%d initiated_read=%d both_invalid=%d same_thread=%d new_thread=%d forked=%d\n",
+        utility, utility_read, default_read, invalid, unchanged, voucher_only_failure, initiated_read, both_invalid,
+        same_thread, new_thread != NULL, forked);
     return utility != 0 || !utility_read || !default_read || invalid != EINVAL || !unchanged ||
-        voucher_only_failure != ENOENT || !initiated_read || both_invalid != EBADMSG;
+        voucher_only_failure != ENOENT || !initiated_read || both_invalid != EBADMSG ||
+        !same_thread || !new_thread || forked != 0;
 }

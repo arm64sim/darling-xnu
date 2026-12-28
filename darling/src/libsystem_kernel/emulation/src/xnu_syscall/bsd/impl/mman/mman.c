@@ -358,6 +358,25 @@ _Static_assert(sizeof(struct dc_procmap_query) == 104, "PROCMAP_QUERY ABI");
 
 static int prot_bsd_to_linux(int prot);
 
+/* The mapping that holds `at`, or the next one above it, asked of the kernel on
+ * `fd` (/proc/self/maps, open): 1, 0 when there is none, or -1 when it can't
+ * tell (Linux before 6.11). */
+int __darling_next_mapping(int fd, unsigned long at, unsigned long* start, unsigned long* end, int* prot)
+{
+	struct dc_procmap_query q;
+	__builtin_memset(&q, 0, sizeof(q));
+	q.size = sizeof(q);
+	q.query_flags = DC_PROCMAP_COVERING_OR_NEXT;
+	q.query_addr = at;
+	int ret = LINUX_SYSCALL(__NR_ioctl, fd, DC_PROCMAP_QUERY, &q);
+	if (ret < 0)
+		return ret == -LINUX_ENOENT ? 0 : -1;
+	*start = q.vma_start;
+	*end = q.vma_end;
+	*prot = (int) (q.vma_flags & 7); /* readable/writable/executable = VM_PROT bits */
+	return 1;
+}
+
 void __darling_maxprot_clamp_current(unsigned long addr, unsigned long len, int max)
 {
 	unsigned long start, end;
@@ -373,20 +392,16 @@ void __darling_maxprot_clamp_current(unsigned long addr, unsigned long len, int 
 		return;
 	unsigned long at = start;
 	while (at < end) {
-		struct dc_procmap_query q;
-		__builtin_memset(&q, 0, sizeof(q));
-		q.size = sizeof(q);
-		q.query_flags = DC_PROCMAP_COVERING_OR_NEXT;
-		q.query_addr = at;
-		if (LINUX_SYSCALL(__NR_ioctl, fd, DC_PROCMAP_QUERY, &q) < 0 || q.vma_start >= end)
+		unsigned long vma_start, vma_end;
+		int cur;
+		if (__darling_next_mapping(fd, at, &vma_start, &vma_end, &cur) <= 0 || vma_start >= end)
 			break;
-		unsigned long lo = q.vma_start > start ? q.vma_start : start;
-		unsigned long hi = q.vma_end < end ? q.vma_end : end;
-		int cur = (int) (q.vma_flags & 7); /* readable/writable/executable = VM_PROT bits */
+		unsigned long lo = vma_start > start ? vma_start : start;
+		unsigned long hi = vma_end < end ? vma_end : end;
 		int lowered = cur & max;
 		if (lowered != cur)
 			LINUX_SYSCALL3(__NR_mprotect, lo, hi - lo, prot_bsd_to_linux(lowered));
-		at = q.vma_end;
+		at = vma_end;
 	}
 	LINUX_SYSCALL(__NR_close, fd);
 }
@@ -409,19 +424,32 @@ static int prot_bsd_to_linux(int prot)
 /* XNU osfmk/mach/arm/vm_param.h: macOS MACH_VM_MAX_ADDRESS_RAW. */
 #define DARWIN_ARM64_MMAP_LIMIT 0x00007ffffe000000ULL
 #define LOW_VA_GRANULE 0x1000000ULL
+#define LOW_VA_START 0x500000000ULL
+/* XNU runs no arm64 program that leaves memory below this usable (bsd/kern/mach_loader.c).
+ * Swift relies on it: it takes a smaller pointer for an enum case (SwiftShims/System.h). */
+#define DARWIN_ARM64_MMAP_MIN 0x100000000ULL
 
 static void* mmap_low(unsigned long len, int prot, int flags, int fd, long pos)
 {
 	/* Share the old Mach ANYWHERE fallback policy with direct BSD mappings. */
-	static uintptr_t next_low_vm_addr = 0x500000000ULL;
+	static uintptr_t next_low_vm_addr = LOW_VA_START;
 	uintptr_t span;
+	int wrapped = 0;
 	if (len > DARWIN_ARM64_MMAP_LIMIT - (LOW_VA_GRANULE - 1))
 		return (void*)-LINUX_ENOMEM;
 	span = (len + LOW_VA_GRANULE - 1) & ~(LOW_VA_GRANULE - 1);
 	for (;;) {
 		uintptr_t candidate = __atomic_load_n(&next_low_vm_addr, __ATOMIC_RELAXED);
-		if (candidate >= DARWIN_ARM64_MMAP_LIMIT || span > DARWIN_ARM64_MMAP_LIMIT - candidate)
-			return (void*)-LINUX_ENOMEM;
+		if (candidate >= DARWIN_ARM64_MMAP_LIMIT || span > DARWIN_ARM64_MMAP_LIMIT - candidate) {
+			if (wrapped)
+				return (void*)-LINUX_ENOMEM;
+			/* Start over once, for ranges that were unmapped since.
+			 * Test: darling/tests/mmap-range-reuse.c */
+			wrapped = 1;
+			__atomic_compare_exchange_n(&next_low_vm_addr, &candidate, LOW_VA_START,
+					0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+			continue;
+		}
 		if (!__atomic_compare_exchange_n(&next_low_vm_addr, &candidate, candidate + span,
 				0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
 			continue;
@@ -522,6 +550,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
 	if ((linux_flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
 			((uintptr_t)start >= DARWIN_ARM64_MMAP_LIMIT || len > DARWIN_ARM64_MMAP_LIMIT - (uintptr_t)start))
 		return (void*)(long)-EINVAL;
+
+	/* Linux would grant a lower hint; vm_map_enter() (osfmk/vm/vm_map.c) raises it.
+	 * libmalloc gives such hints. Test: darling/tests/mmap-low-hints.c */
+	if (!(linux_flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
+			start != NULL && (uintptr_t)start < DARWIN_ARM64_MMAP_MIN)
+		start = (void*)DARWIN_ARM64_MMAP_MIN;
 #endif
 
 #ifdef __NR_mmap2

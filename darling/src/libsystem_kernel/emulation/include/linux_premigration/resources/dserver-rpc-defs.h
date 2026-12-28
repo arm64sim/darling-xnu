@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <sys/_types/_iovec_t.h>
 
+#include <darling/emulation/xnu_syscall/bsd/impl/network/connect.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/recvmsg.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
@@ -16,6 +17,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 
 #include <darlingserver/rpc-supplement.h>
 
@@ -98,7 +100,7 @@ long __dserver_rpc_guest_sendmsg(int socket, const dserver_rpc_hooks_msghdr_t* m
 long __dserver_rpc_guest_recvmsg(int socket, dserver_rpc_hooks_msghdr_t* message, int flags);
 #endif
 
-static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+static long int dserver_rpc_hooks_send_raw(int socket, const dserver_rpc_hooks_msghdr_t* message) {
 #ifdef LINUX_ABI_GUEST_BIG_ENDIAN
 	return __dserver_rpc_guest_sendmsg(socket, message, 0);
 #elif defined(__NR_socketcall)
@@ -108,15 +110,131 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
 #endif
 };
 
-// x86Sim: how many times a thread looks for darlingserver's reply without waiting (recvmsg with MSG_DONTWAIT, then
-// DSERVER_RPC_SPIN_PAUSES pause instructions: about 0.25 us a look) before it sleeps in recvmsg(). Most calls are
-// answered within a few microseconds, and a thread that is still awake then saves its own sleep and wakeup and the
-// server the work of waking it: a sleeping round trip over the socket costs about 3 us on its own, one where both
-// ends are awake about 1 us. The pauses leave the core's other hardware thread (often the server, or the thread
-// that will reply) most of its time. 0: always sleep at once (as before). DARLING_RPC_SPIN=<n> in a program's
-// environment sets it (dserver-rpc-defs.c).
+// How many times a thread looks for darlingserver's reply without waiting (recvmsg with MSG_DONTWAIT, then
+// DSERVER_RPC_SPIN_PAUSES spin-wait hints: under a microsecond a look) before it sleeps in recvmsg(). When the server
+// answers within a few microseconds, a thread that is still awake saves its own sleep and wakeup and the server the work
+// of waking it; when it does not, all the looks were for nothing. DARLING_RPC_SPIN=<n> in a program's environment sets it
+// (dserver-rpc-defs.c): 0 never looks, any other number looks up to that many times on every call. Without it
+// (DSERVER_RPC_SPIN_ADAPTIVE) a call looks up to DSERVER_RPC_SPIN_LOOKS times, but only while that pays off.
 #define DSERVER_RPC_SPIN_PAUSES 8
+#define DSERVER_RPC_SPIN_LOOKS 24
+#define DSERVER_RPC_SPIN_ADAPTIVE (-1)
 extern int __dserver_rpc_spin;
+
+// Each thread decides for itself whether looking pays off:
+// - It looks only when its previous call ended less than DSERVER_RPC_SPIN_GAP_US ago. darlingserver keeps looking for
+//   the next call only for a short while after one (20 us by default), so a call that comes later most likely has to
+//   wake the server, and a spin would last through that wakeup: more CPU than the thread's own sleep costs.
+// - A spin that misses (the thread sleeps for the reply anyway) costs several times what a caught reply saves, so
+//   the thread's "debt" grows by DSERVER_RPC_SPIN_MISS_COST for every miss and shrinks by one for every reply caught:
+//   the thread keeps looking while at least two thirds of its spins catch the reply. At DSERVER_RPC_SPIN_DEBT_LIMIT
+//   it stops looking, and then looks only on every DSERVER_RPC_SPIN_PROBE_EVERY-th call: a reply caught there brings
+//   it back under the limit.
+// The state is kept per RPC socket, and every thread has a socket of its own. A new thread, or a fork child, goes on with
+// what the last thread on its descriptor left, and two threads whose sockets share a slot share the estimate, without a
+// lock: it only affects how often they look, and a probe corrects a debt that is not theirs.
+#define DSERVER_RPC_SPIN_SLOTS 256
+#define DSERVER_RPC_SPIN_GAP_US 20
+#define DSERVER_RPC_SPIN_DEBT_LIMIT 8
+#define DSERVER_RPC_SPIN_MISS_COST 2
+#define DSERVER_RPC_SPIN_PROBE_EVERY 32
+
+struct dserver_rpc_spin_state {
+	unsigned int last_end_us; // when the thread's previous call ended (dserver_rpc_spin_now_us(), wraps around)
+	unsigned char debt;
+	unsigned char calls_skipped;
+};
+extern struct dserver_rpc_spin_state __dserver_rpc_spin_states[DSERVER_RPC_SPIN_SLOTS];
+
+// the monotonic clock in microseconds, truncated to 32 bits; false where only a system call can read it (dserver-rpc-defs.c)
+_Bool dserver_rpc_spin_now_us(unsigned int* now);
+
+// a hint to the CPU that this is a spin-wait loop (gives a sibling hardware thread most of the core)
+static inline void dserver_rpc_spin_hint(void) {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__builtin_arm_yield();
+#endif
+}
+
+// how many times this call looks for the reply before sleeping
+static inline int dserver_rpc_spin_looks(struct dserver_rpc_spin_state* state) {
+	if (__dserver_rpc_spin != DSERVER_RPC_SPIN_ADAPTIVE) {
+		return __dserver_rpc_spin;
+	}
+	unsigned int now;
+	if (!dserver_rpc_spin_now_us(&now) || now - __atomic_load_n(&state->last_end_us, __ATOMIC_RELAXED) >= DSERVER_RPC_SPIN_GAP_US) {
+		return 0;
+	}
+	if (__atomic_load_n(&state->debt, __ATOMIC_RELAXED) < DSERVER_RPC_SPIN_DEBT_LIMIT) {
+		return DSERVER_RPC_SPIN_LOOKS;
+	}
+	const unsigned char skipped = __atomic_load_n(&state->calls_skipped, __ATOMIC_RELAXED) + 1;
+	const _Bool probe = skipped >= DSERVER_RPC_SPIN_PROBE_EVERY;
+	__atomic_store_n(&state->calls_skipped, probe ? 0 : skipped, __ATOMIC_RELAXED);
+	return probe ? DSERVER_RPC_SPIN_LOOKS : 0;
+}
+
+// the thread has its message: whether it looked for it, and whether it caught it that way
+static inline void dserver_rpc_spin_record(struct dserver_rpc_spin_state* state, _Bool looked, _Bool caught) {
+	if (__dserver_rpc_spin != DSERVER_RPC_SPIN_ADAPTIVE) {
+		return;
+	}
+	if (looked) {
+		unsigned char debt = __atomic_load_n(&state->debt, __ATOMIC_RELAXED);
+		if (caught) {
+			debt = (debt > 0) ? debt - 1 : 0;
+		} else {
+			debt = (debt + DSERVER_RPC_SPIN_MISS_COST < DSERVER_RPC_SPIN_DEBT_LIMIT) ?
+				debt + DSERVER_RPC_SPIN_MISS_COST : DSERVER_RPC_SPIN_DEBT_LIMIT;
+		}
+		__atomic_store_n(&state->debt, debt, __ATOMIC_RELAXED);
+	}
+	unsigned int now;
+	if (dserver_rpc_spin_now_us(&now)) {
+		__atomic_store_n(&state->last_end_us, now, __ATOMIC_RELAXED);
+	}
+}
+
+// A send to an address looks the server's socket up by its path every time, more than half of the call. The thread's
+// socket is connected at its first send instead: a new one (a thread's, a fork child's) says so with ENOTCONN.
+static long int dserver_rpc_hooks_send_connected(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+	dserver_rpc_hooks_msghdr_t connected = *message;
+	connected.msg_name = NULL;
+	connected.msg_namelen = 0;
+	long int ret = dserver_rpc_hooks_send_raw(socket, &connected);
+	if (ret != -LINUX_ENOTCONN) {
+		return ret;
+	}
+#ifdef __NR_socketcall
+	LINUX_SOCKETCALL(LINUX_SYS_CONNECT, socket, message->msg_name, message->msg_namelen);
+#else
+	LINUX_SYSCALL(__NR_connect, socket, message->msg_name, message->msg_namelen);
+#endif
+	return dserver_rpc_hooks_send_raw(socket, message);
+};
+
+#ifdef DSERVER_RPC_VOUCHER_WITH_NEXT_CALL
+extern bool __dserver_rpc_vouchers_wait; // a thread of this process has used dserver_rpc_voucher_with_next_call()
+long int __dserver_rpc_hooks_send_with_voucher(int socket, const dserver_rpc_hooks_msghdr_t* message);
+#endif
+
+static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+#ifdef DSERVER_RPC_VOUCHER_WITH_NEXT_CALL
+	if (__atomic_load_n(&__dserver_rpc_vouchers_wait, __ATOMIC_RELAXED)) {
+		return __dserver_rpc_hooks_send_with_voucher(socket, message);
+	}
+#endif
+	return dserver_rpc_hooks_send_connected(socket, message);
+};
+
+#ifndef VARIANT_DYLD
+// x86Sim: called with the address and length of what darlingserver maps into the process where it likes (a message's
+// out-of-line data, vm_read's copy). A program with 16K pages frees that in whole pages of its own; its translator sets
+// this and frees no more than was mapped. Runs in signal handlers too.
+extern void (*__darling_server_mapped)(uint64_t address, uint64_t length);
+#endif
 
 static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_msghdr_t* out_message) {
 	long int ret = 0;
@@ -124,8 +242,12 @@ static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_
 	// for the next message, or a descriptor that comes with it (an S2C mmap after an S2C munmap) would be dropped.
 	__typeof__(out_message->msg_controllen) controllen = out_message->msg_controllen;
 
+	struct dserver_rpc_spin_state* spin_state = &__dserver_rpc_spin_states[(unsigned int)socket % DSERVER_RPC_SPIN_SLOTS];
+	const int looks = dserver_rpc_spin_looks(spin_state);
+	int spin;
+
 retry:
-	for (int spin = __dserver_rpc_spin; ; spin--) {
+	for (spin = looks; ; spin--) {
 		out_message->msg_controllen = controllen;
 		const int flags = (spin > 0) ? LINUX_MSG_DONTWAIT : 0;
 #ifdef LINUX_ABI_GUEST_BIG_ENDIAN
@@ -139,21 +261,23 @@ retry:
 			break;
 		}
 		for (int pause = 0; pause < DSERVER_RPC_SPIN_PAUSES; pause++) {
-#if defined(__x86_64__) || defined(__i386__)
-			__builtin_ia32_pause();
-#elif defined(__aarch64__)
-			__builtin_arm_yield();
-#endif
+			dserver_rpc_spin_hint();
 		}
 	}
 	if (ret < 0) {
 		return ret;
 	}
+	dserver_rpc_spin_record(spin_state, looks > 0, spin > 0);
 
 	if (ret >= sizeof(dserver_s2c_callhdr_t)) {
 		dserver_s2c_callhdr_t* callhdr = out_message->msg_iov->iov_base;
 
-		if (callhdr->call_number == 0x52cca11) {
+		if (callhdr->call_number == DSERVER_S2C_CALL_NUMBER_WITHOUT_SEQUENCE) {
+			__simple_printf("darlingserver is older than libsystem_kernel; install both from the same build\n");
+			__simple_abort();
+		}
+
+		if (callhdr->call_number == DSERVER_S2C_CALL_NUMBER) {
 			// this is an S2C call
 			// handle it
 			switch (callhdr->s2c_number) {
@@ -161,11 +285,12 @@ retry:
 					dserver_s2c_call_mmap_t* mmap_call = out_message->msg_iov->iov_base;
 					uint64_t call_ret;
 					dserver_s2c_reply_mmap_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_mmap,
+						.header.sequence = callhdr->sequence,
 						.address = 0,
 						.errno_result = 0,
 					};
@@ -206,6 +331,10 @@ retry:
 						reply.address = (uint64_t)-1;
 					} else {
 						reply.address = call_ret;
+#ifndef VARIANT_DYLD
+						if (__darling_server_mapped != NULL && mmap_call->address == 0)
+							__darling_server_mapped(call_ret, mmap_call->length);
+#endif
 					}
 
 #ifdef __NR_socketcall
@@ -222,11 +351,12 @@ retry:
 					dserver_s2c_call_munmap_t* munmap_call = out_message->msg_iov->iov_base;
 					int call_ret;
 					dserver_s2c_reply_munmap_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_munmap,
+						.header.sequence = callhdr->sequence,
 						.return_value = 0,
 						.errno_result = 0,
 					};
@@ -254,11 +384,12 @@ retry:
 					dserver_s2c_call_mprotect_t* mprotect_call = out_message->msg_iov->iov_base;
 					int call_ret;
 					dserver_s2c_reply_mprotect_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_mprotect,
+						.header.sequence = callhdr->sequence,
 						.return_value = 0,
 						.errno_result = 0,
 					};
@@ -286,11 +417,12 @@ retry:
 					dserver_s2c_call_msync_t* msync_call = out_message->msg_iov->iov_base;
 					int call_ret;
 					dserver_s2c_reply_msync_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_msync,
+						.header.sequence = callhdr->sequence,
 						.return_value = 0,
 						.errno_result = 0,
 					};

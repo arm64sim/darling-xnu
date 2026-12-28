@@ -93,6 +93,7 @@ __darling_libkernel_init(_libkernel_functions_t fns,
 extern void psynch_inproc_init(const char* envp[]);
 // reads the kill switch of in-process Mach messaging (emulation/.../mach/impl/mach_sq.c)
 extern void mach_sq_init(const char* envp[]);
+extern void mach_lazy_set_init(const char* envp[]);
 // how long a thread looks for darlingserver's reply before it sleeps (emulation/.../resources/dserver-rpc-defs.c)
 extern void dserver_rpc_spin_init(const char* envp[]);
 #if defined(__aarch64__) || defined(__arm64__)
@@ -101,6 +102,10 @@ extern void sigexc_crashlog_init(const char* envp[], const char* apple[]);
 #endif
 // reads the switch of the arm64 instruction emulation (emulation/.../signal/arm64_insn_emu.c)
 extern void arm64_insn_emu_init(const char* envp[]);
+#ifdef __ppc__
+// takes _cpu_capabilities and _cpu_has_altivec from the commpage (ppc/darling_ppc_support.c)
+extern void _init_cpu_capabilities(void);
+#endif
 #endif
 
 void
@@ -136,9 +141,13 @@ __libkernel_init(_libkernel_functions_t fns,
 #endif
 	}
 	mach_init(apple);
+#ifdef __ppc__
+	_init_cpu_capabilities();
+#endif
 	sigexc_setup();
 	psynch_inproc_init(envp);
 	mach_sq_init(envp);
+	mach_lazy_set_init(envp);
 	dserver_rpc_spin_init(envp);
 #if defined(__aarch64__) || defined(__arm64__)
 	sigexc_crashlog_init(envp, apple);

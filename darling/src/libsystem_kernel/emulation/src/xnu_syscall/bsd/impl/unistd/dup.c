@@ -8,6 +8,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/fd_confined.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 
 __attribute__((weak))
@@ -32,6 +33,7 @@ long sys_dup(int fd)
 			kqueue_dup(fd, ret);
 			bpf_device_dup(fd, ret);
 			socket_tables_dup(fd, ret); // x86Sim
+			fd_confined_dup(fd, ret);
 		}
 	}
 

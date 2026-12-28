@@ -14,6 +14,8 @@ extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ n); // x86Sim
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/dirent/getdirentries.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/process_facts.h>
+#include <darling/emulation/conversion/stat/dev.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
@@ -207,7 +209,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 			else
 			{
 				bool is_64_bit;
-				if (dserver_rpc_task_is_64_bit(__simple_atoi(dent->d_name, NULL), &is_64_bit) >= 0 || proc_is_zombie(dent->d_name))
+				if (process_is_64_bit(__simple_atoi(dent->d_name, NULL), &is_64_bit) >= 0 || proc_is_zombie(dent->d_name))
 					nproc++;
 			}
 
@@ -268,15 +270,13 @@ static const char* path_basename(const char* path)
 bool darling_process_name(int pid, char* out, unsigned long size)
 {
 	char path[1024];
-	uint64_t fullLength = 0;
 	const char* base = "";
 
 	if (size == 0)
 		return false;
 	// The Mach-O executable darlingserver recorded for the process (inherited by forked children)...
-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+	if (executable_path(pid, path, sizeof(path)) != 0)
 		return false; // darlingserver does not know it: host process or already gone
-	path[sizeof(path) - 1] = '\0';
 	base = path_basename(path);
 	// ...or, when a registered guest has none yet, argv[0] from its command line.
 	if (*base == '\0') {
@@ -413,7 +413,7 @@ void darling_process_uidgid(int pid, int* uid, int* gid)
 	// Read-only: the credentials the target's audit token carries. Ids are unsigned, so a
 	// negative value is a real id (nobody is -2): only the reply code says whether they are valid.
 	// An unknown or dead target falls back to our own credentials.
-	if (dserver_rpc_process_uidgid(pid, &target_uid, &target_gid) == 0)
+	if (process_uidgid(pid, &target_uid, &target_gid) == 0)
 	{
 		*uid = target_uid;
 		*gid = target_gid;
@@ -495,7 +495,7 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 	kinfo->kinfo.kp_proc.p_pid = __simple_atoi(name, NULL);
 
 	bool is_64_bit;
-	if (dserver_rpc_task_is_64_bit(kinfo->kinfo.kp_proc.p_pid, &is_64_bit) < 0) {
+	if (process_is_64_bit(kinfo->kinfo.kp_proc.p_pid, &is_64_bit) < 0) {
 		if (!proc_is_zombie(name))
 			goto retnull;
 		is_64_bit = true;
@@ -557,7 +557,7 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 
 	// tty_nr
 	READELEM();
-	kinfo->kinfo.kp_eproc.e_tdev = __simple_atoi(elem, NULL);
+	kinfo->kinfo.kp_eproc.e_tdev = dev_linux_to_bsd((unsigned int)__simple_atoi(elem, NULL));
 	if (kinfo->kinfo.kp_eproc.e_tdev != 0)
 		kinfo->kinfo.kp_proc.p_flag |= P_CONTROLT;
 
@@ -644,7 +644,7 @@ static void free_chain(struct kinfo_proc_chain* chain)
 int _sysctl_procargs(int pid, char* buf, unsigned long* buflen)
 {
 	bool is_64_bit;
-	if (dserver_rpc_task_is_64_bit(pid, &is_64_bit) < 0)
+	if (process_is_64_bit(pid, &is_64_bit) < 0)
 		return -ESRCH;
 
 	char path[56];

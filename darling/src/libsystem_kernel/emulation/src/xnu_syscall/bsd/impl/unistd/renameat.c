@@ -10,6 +10,7 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fsgetpath.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/xattr/appledouble.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/dot_name.h>
 
 extern char* strcpy(char* dst, const char* src);
 
@@ -34,6 +35,11 @@ long sys_renameat(int oldfd, const char* oldpath, int newfd, const char* newpath
 	ret = vchroot_expand(&vc2);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
+
+	if (darling_last_component_dots(oldpath))
+		return darling_refuse_dot_name(vc.dfd, vc.path);
+	if (darling_last_component_dots(newpath))
+		return darling_refuse_dot_name(vc2.dfd, vc2.path);
 
 	// x86Sim: IDs handed out for the object (fsgetpath, bookmarks) follow it to its new path
 	struct fsgp_rename fr;

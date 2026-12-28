@@ -5,6 +5,8 @@
 //   them, so it switches for fewer than half of the calls;
 // - isolated: 300 calls 2 ms apart; the thread sleeps for each reply at once (the server had to be woken for the
 //   call, so looking would only burn CPU), so it switches for the call and for the usleep in between, two per round.
+// Run it on a host that is not busy: with more runnable threads than CPUs the server gets to run too late for some
+// looks in the first case, and then the thread rightly stops looking; in the second it catches some of the replies.
 // With DARLING_RPC_SPIN=0 in the environment the thread never looks: run with "off" as the argument to check that
 // it then switches for every back-to-back call.
 // The server half of the spin is checked by darlingserver's tests/server-spin.sh, which runs this program with
