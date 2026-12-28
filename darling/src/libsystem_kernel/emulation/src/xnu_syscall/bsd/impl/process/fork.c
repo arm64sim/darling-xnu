@@ -170,6 +170,7 @@ long sys_fork(void)
 		// darlingserver's thread for it is a new one
 		_pthread_setspecific_direct(__PTK_DARLING_SELF_QOS, NULL);
 		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_COUNT, NULL);
+		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_UNSENT, NULL);
 
 		/* release the maximum-protection table lock if another, now-gone
 		 * thread held it when we forked (see mman.c). */

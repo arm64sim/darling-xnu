@@ -13,6 +13,7 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/common/tsd.h>
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -197,7 +198,7 @@ static inline void dserver_rpc_spin_record(struct dserver_rpc_spin_state* state,
 
 // A send to an address looks the server's socket up by its path every time, more than half of the call. The thread's
 // socket is connected at its first send instead: a new one (a thread's, a fork child's) says so with ENOTCONN.
-static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+static long int dserver_rpc_hooks_send_connected(int socket, const dserver_rpc_hooks_msghdr_t* message) {
 	dserver_rpc_hooks_msghdr_t connected = *message;
 	connected.msg_name = NULL;
 	connected.msg_namelen = 0;
@@ -211,6 +212,39 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
 	LINUX_SYSCALL(__NR_connect, socket, message->msg_name, message->msg_namelen);
 #endif
 	return dserver_rpc_hooks_send_raw(socket, message);
+};
+
+#if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
+extern _Bool __dserver_rpc_self_voucher_unsent; // a thread of this process has had __PTK_DARLING_SELF_VOUCHER_UNSENT
+#endif
+
+// With the voucher the thread has set since its last call (bsdthread_ctl.c), if there is one.
+static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+#if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
+	if (__atomic_load_n(&__dserver_rpc_self_voucher_unsent, __ATOMIC_RELAXED)) {
+		void* const unsent = _pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER_UNSENT);
+		dserver_rpc_callhdr_t* const call = message->msg_iov->iov_base;
+		if (unsent != NULL && message->msg_iovlen == 1 && call->number != dserver_callnum_s2c && call->number != dserver_callnum_push_reply &&
+				(call->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
+			uint32_t voucher = (uint32_t)(uintptr_t)unsent;
+			dserver_rpc_hooks_iovec_t parts[2] = { *message->msg_iov, { .iov_base = &voucher, .iov_len = sizeof(voucher) } };
+			dserver_rpc_hooks_msghdr_t both = *message;
+			both.msg_iov = parts;
+			both.msg_iovlen = 2;
+			call->number |= DSERVER_CALL_SELF_VOUCHER_FLAG;
+			long int sent = dserver_rpc_hooks_send_connected(socket, &both);
+			call->number &= ~DSERVER_CALL_SELF_VOUCHER_FLAG;
+			if (sent < 0) {
+				return sent;
+			}
+			// a signal handler that ran meanwhile can have set another one, which the message above has replaced again
+			void* const now = _pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER);
+			_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_UNSENT, (uint32_t)(uintptr_t)now == voucher ? NULL : (void*)(1ul << 32 | (uint32_t)(uintptr_t)now));
+			return sent - (long int)sizeof(voucher);
+		}
+	}
+#endif
+	return dserver_rpc_hooks_send_connected(socket, message);
 };
 
 #ifndef VARIANT_DYLD

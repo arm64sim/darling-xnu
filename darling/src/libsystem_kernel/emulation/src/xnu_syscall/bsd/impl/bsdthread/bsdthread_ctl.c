@@ -20,6 +20,10 @@
 #include <pthread/bsdthread_private.h>
 #include <pthread/priority_private.h>
 
+#if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
+_Bool __dserver_rpc_self_voucher_unsent;
+#endif
+
 // libdispatch also sets the voucher the thread has already. Then there is nothing to do as long as the name has been a
 // send right all the time since: it still names the voucher darlingserver keeps for the thread.
 static long set_self_voucher(mach_port_name_t voucher)
@@ -29,6 +33,20 @@ static long set_self_voucher(mach_port_name_t voucher)
 	if (count != 0 && (uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER_COUNT) == count &&
 			(uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER) == voucher)
 		return 0;
+
+#if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
+	// Only the thread itself can ask for its voucher, with an RPC, and libdispatch sets one or two for each work item. So a set
+	// that can't fail waits for the thread's next RPC, which takes it along (dserver_rpc_hooks_send_message()). The thread
+	// keeps the right meanwhile, as libdispatch does: a voucher whose last right another thread releases before is not set.
+	if (voucher == MACH_PORT_NULL || mach_sq_is_voucher(voucher)) {
+		__atomic_store_n(&__dserver_rpc_self_voucher_unsent, true, __ATOMIC_RELAXED);
+		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER, (void*)(uintptr_t)voucher);
+		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_COUNT, (void*)count);
+		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_UNSENT, (void*)(1ul << 32 | voucher));
+		return 0;
+	}
+#endif
+	// (an unsent one goes along: the thread keeps it when this one is refused)
 
 	int status = dserver_rpc_thread_set_voucher(voucher);
 	if (status < 0)
