@@ -52,6 +52,27 @@ static int host_file_stat(int fd, struct linux_stat* status)
 #endif
 }
 
+// Arm64Sim: dyld_sim keeps the simulator's shared cache by its file system and file ID and asks fsgetpath for the path
+// again (dyld_shared_cache_file_path()), but opens it without getattrlist, which is what remembers IDs: the answer was
+// NULL, and CloudKit's cloudd, which makes a string of it, ends on that. libarm64jit answers it itself on x86-64
+// (x86sim#946). Test: arm64sim's tests/arm64/cachepath.c.
+static void remember_shared_cache(int fd, const char* path)
+{
+	static const char prefix[] = "dyld_sim_shared_cache_";
+	struct linux_stat st;
+	const char* name = path;
+	if (path[0] != '/')
+		return;
+	for (const char* p = path; *p; p++)
+		if (*p == '/')
+			name = p + 1;
+	for (__SIZE_TYPE__ i = 0; i < sizeof(prefix) - 1; i++)
+		if (name[i] != prefix[i])
+			return;
+	if (host_file_stat(fd, &st) >= 0)
+		fsgetpath_remember((unsigned int) st.st_dev, st.st_ino, path);
+}
+
 static int reopen_non_symlink(int pfd, int linux_flags)
 {
 	struct linux_stat st;
@@ -391,6 +412,9 @@ lookup:
 				ret = reopen_non_symlink(ret, linux_flags);
 		}
 	}
+
+	if (ret >= 0)
+		remember_shared_cache(ret, filename);
 
 	ret = nofile_limit_check_new(ret);
 	if (lock && ret >= 0)
