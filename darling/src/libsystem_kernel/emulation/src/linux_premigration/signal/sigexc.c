@@ -18,6 +18,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/psynch_inproc.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
@@ -342,6 +343,15 @@ static void run_app_handler_off_altstack(void* arg)
 	}
 }
 
+// The slot counts the guest's handlers in its low half and the signals the guest does not see in its high half.
+#define SIGEXC_UNSEEN ((uintptr_t) 1 << (sizeof(uintptr_t) * 4))
+
+// Does not ask whether there is a TSD: sigexc_handler() has used it for its fault guard by then.
+void sigexc_count_unseen(void)
+{
+	_pthread_setspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN, (void*)(sigexc_interruptions() + SIGEXC_UNSEEN));
+}
+
 void sigexc_run_app_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt,
 		const linux_sigset_t* mask)
 {
@@ -349,8 +359,7 @@ void sigexc_run_app_handler(int linux_signum, struct linux_siginfo* info, struct
 	// signal stays blocked, and so it stays after that handler (the rest of the caller,
 	// dserver_rpc_interrupt_exit() included, runs with it until sigreturn restores the interrupted
 	// mask; faults then cannot be caught there).
-	_pthread_setspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN,
-			(void*)((uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN) + 1));
+	_pthread_setspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN, (void*)(sigexc_interruptions() + 1));
 
 	uintptr_t stack = ctxt ? app_handler_stack(linux_signum, ctxt) : 0;
 	const linux_sigset_t all = ~0ull;
@@ -814,10 +823,9 @@ void sigexc_kqueue_unwatch(int linux_signum, int fd)
 		LINUX_SYSCALL0(__NR_sched_yield);
 }
 
-static void sigexc_kqueue_notify(int linux_signum)
+// Adds count to every watcher's eventfd but except_fd.
+static void sigexc_kqueue_count(int linux_signum, uint64_t count, int except_fd)
 {
-	static const uint64_t one = 1;
-
 	if (linux_signum <= 0 || linux_signum >= 32)
 		return;
 
@@ -825,10 +833,28 @@ static void sigexc_kqueue_notify(int linux_signum)
 	for (int i = 0; i < SIGEXC_KQUEUE_WATCHERS; i++)
 	{
 		int slot = __atomic_load_n(&kqueue_watchers[linux_signum][i], __ATOMIC_ACQUIRE);
-		if (slot != 0)
-			LINUX_SYSCALL(__NR_write, slot - 1, &one, sizeof(one));
+		if (slot != 0 && slot - 1 != except_fd)
+			LINUX_SYSCALL(__NR_write, slot - 1, &count, sizeof(count));
 	}
 	__atomic_sub_fetch(&kqueue_notifiers, 1, __ATOMIC_ACQ_REL);
+}
+
+// Without this, a signal in the child of fork() would be written to whatever
+// now has the descriptor numbers of the parent's eventfds.
+void sigexc_kqueue_postfork_child(void)
+{
+	__builtin_memset(kqueue_watchers, 0, sizeof(kqueue_watchers));
+	kqueue_notifiers = 0;
+}
+
+static void sigexc_kqueue_notify(int linux_signum)
+{
+	sigexc_kqueue_count(linux_signum, 1, -1);
+}
+
+void sigexc_kqueue_taken(int linux_signum, int own_fd, int count)
+{
+	sigexc_kqueue_count(linux_signum, count, own_fd);
 }
 
 #define SIGEXC_SI_TKILL (-6)
@@ -884,7 +910,18 @@ static void handle_signal_without_server(int linux_signum, struct linux_siginfo*
 
 unsigned long sigexc_handlers_run(void)
 {
-	return (unsigned long)(uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN);
+	return sigexc_interruptions() & (SIGEXC_UNSEEN - 1);
+}
+
+uintptr_t sigexc_interruptions(void)
+{
+	return bsdthread_registered() ? (uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN) : 0;
+}
+
+bool sigexc_only_unseen_since(uintptr_t interruptions)
+{
+	uintptr_t now = sigexc_interruptions();
+	return now != interruptions && ((now ^ interruptions) & (SIGEXC_UNSEEN - 1)) == 0;
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
@@ -974,11 +1011,11 @@ static bool default_action_ignores(int bsd_signum)
 
 // Whether this handler will run a handler of the application for the signal (unless the server changes the signal,
 // as a debugger can). Only such a signal ends a wait of the thread in XNU: psignal_internal() calls
-// thread_abort_safely() for a signal it delivers, not for one that is ignored, by SIG_IGN or by default, nor for
-// SIGCONT, which this handler passes over. For any other, the interrupt is transparent, as Darling's own are.
+// thread_abort_safely() for a signal it delivers, not for one that is ignored, by SIG_IGN or by default. For any other,
+// the interrupt is transparent, as Darling's own are.
 static bool runs_app_handler(int linux_signum)
 {
-	if (linux_signum == LINUX_SIGCONT || linux_signum <= 0 || linux_signum >= 32)
+	if (linux_signum <= 0 || linux_signum >= 32)
 		return false;
 	if (signum_linux_to_bsd(linux_signum) <= 0)
 		return false;
@@ -1012,8 +1049,29 @@ void restart_if_in_restartable_range(struct linux_ucontext* ctxt)
 #endif
 }
 
+// How many SIGCONTs the threads of this process have taken.
+static unsigned int continues;
+
+// Whether a SIGCONT came while the handler of a SIGTSTP, SIGTTIN or SIGTTOU ran (`before` is `continues` at its start).
+// Linux removes a pending SIGCONT when such a signal is sent, so one that is there now came later, and it has ended the
+// stop. The SIGCONT with which a debugger resumes the process does not.
+static bool continued_since(unsigned int before)
+{
+	linux_sigset_t pending = 0;
+	int32_t tracer = 0;
+
+	LINUX_SYSCALL(__NR_rt_sigpending, &pending, sizeof(linux_sigset_t));
+	if (__atomic_load_n(&continues, __ATOMIC_SEQ_CST) == before && !(pending & (1ull << (LINUX_SIGCONT - 1))))
+		return false;
+	return dserver_rpc_get_tracer(&tracer) >= 0 && tracer == 0;
+}
+
 void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
+	if (linux_signum == LINUX_SIGCONT)
+		__atomic_add_fetch(&continues, 1, __ATOMIC_SEQ_CST);
+	const unsigned int continues_before = __atomic_load_n(&continues, __ATOMIC_SEQ_CST);
+
 #if defined(__aarch64__) || defined(__arm64__)
 	// Consume the emulated register reads before RPC and Mach exception delivery.
 	if (linux_signum == LINUX_SIGILL && info && emulate_arm64_sigill(info, ctxt))
@@ -1089,7 +1147,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 	if (ctxt != NULL)
 		sigexc_unpark_abandoned_altstack(ctxt);
 
-	int status = sigexc_interrupt_enter(!runs_app_handler(linux_signum));
+	// XNU resumes a process for PT_CONTINUE without a signal
+	const bool debugger_resume = linux_signum == LINUX_SIGCONT && info != NULL && info->si_code == SIGEXC_SI_RESUME;
+	int status = sigexc_interrupt_enter(debugger_resume || !runs_app_handler(linux_signum));
 
 	if (status != 0) {
 		handle_signal_without_server(linux_signum, info, ctxt);
@@ -1097,14 +1157,25 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 		return;
 	}
 
+	if (!runs_app_handler(linux_signum))
+		sigexc_count_unseen();
+
 	if (!is_thread_fault(linux_signum, info))
 		sigexc_kqueue_notify(linux_signum);
 
 	kern_printf("sigexc_handler(%d, %p, %p)\n", linux_signum, info, ctxt);
 
 
-	if (linux_signum == LINUX_SIGCONT)
+	if (debugger_resume)
 		goto out;
+	if (linux_signum == LINUX_SIGCONT && !runs_app_handler(linux_signum))
+	{
+		// only a classically traced process (PT_ATTACH, PT_TRACE_ME) reports it: it stops for this signal, too
+		bool classic = false;
+		dserver_rpc_ptrace_resume(getpid(), 0, false, &classic);
+		if (!classic)
+			goto out;
+	}
 
 	int bsd_signum = signum_linux_to_bsd(linux_signum);
 	if (bsd_signum <= 0)
@@ -1232,9 +1303,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 		}
 		else
 		{
-			if (bsd_signum == SIGTSTP || bsd_signum == SIGSTOP)
+			if (bsd_signum == SIGSTOP)
 			{
-				kern_printf("sigexc: emulating SIGTSTP/SIGSTOP\n");
+				kern_printf("sigexc: emulating SIGSTOP\n");
 				LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL0(__NR_getpid), LINUX_SIGSTOP);
 			}
 			else
@@ -1261,7 +1332,13 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 
 				int pid = LINUX_SYSCALL(__NR_getpid);
 				int tid = LINUX_SYSCALL(__NR_gettid);
-				LINUX_SYSCALL(__NR_tgkill, pid, tid, linux_signum);
+				const bool stop = bsd_signum == SIGTSTP || bsd_signum == SIGTTIN || bsd_signum == SIGTTOU;
+				if (!stop || !continued_since(continues_before))
+					LINUX_SYSCALL(__NR_tgkill, pid, tid, linux_signum);
+
+				// the process goes on after a stop, and its next SIGTSTP is for a debugger or a kqueue filter, too
+				if (bsd_signum == SIGTSTP)
+					install_sigexc_handler(linux_signum, true, true);
 			}
 		}
 	}

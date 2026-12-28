@@ -299,3 +299,27 @@ void socket_nosigpipe_dup(int fd, int copy)
 		slot_set_locked(c, *s);
 	sigsafe_unlock(&nosigpipe_lock, mask);
 }
+
+static const linux_sigset_t sigpipe_mask = 1ull << (LINUX_SIGPIPE - 1);
+
+void nosigpipe_guard_begin(struct nosigpipe_guard* guard)
+{
+	linux_sigset_t pending = 0;
+
+	LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */, &sigpipe_mask, &guard->mask, sizeof(linux_sigset_t));
+	// It can only be pending already if it was blocked.
+	if (guard->mask & sigpipe_mask)
+		LINUX_SYSCALL(__NR_rt_sigpending, &pending, sizeof(linux_sigset_t));
+	guard->pending = (pending & sigpipe_mask) != 0;
+}
+
+void nosigpipe_guard_end(const struct nosigpipe_guard* guard, bool may_have_raised)
+{
+	if (may_have_raised && !guard->pending)
+	{
+		const long timeout[2] = { 0, 0 }; // struct timespec
+		LINUX_SYSCALL(__NR_rt_sigtimedwait, &sigpipe_mask, NULL, timeout, sizeof(linux_sigset_t));
+	}
+	if (!(guard->mask & sigpipe_mask))
+		LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &guard->mask, NULL, sizeof(linux_sigset_t));
+}

@@ -20,6 +20,7 @@
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/other/mach/foreign_hook.h>
+#include <darling/emulation/linux_premigration/signal/sigexc.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
@@ -165,6 +166,8 @@ long sys_fork(void)
 		fork_sync_readers = NULL;
 
 		dserver_ring_postfork_child();
+		// before signals are let through again
+		sigexc_kqueue_postfork_child();
 		psynch_inproc_postfork_child(&psynch_sigmask);
 		mach_sq_postfork_child();
 		dserver_rpc_voucher_postfork_child();

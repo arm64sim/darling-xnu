@@ -92,6 +92,12 @@ int _signal_watch_4libkqueue(int signum, int eventfd);
 VISIBLE
 void _signal_unwatch_4libkqueue(int signum, int eventfd);
 
+// A watcher read `count` pending deliveries of the signal from its signalfd,
+// which takes them from everybody else: counts them on the eventfds of the
+// signal's other watchers. own_eventfd is the reader's (-1 for none).
+VISIBLE
+void _signal_taken_4libkqueue(int signum, int own_eventfd, int count);
+
 // Whether this side of a stream socket can no longer send (EVFILT_WRITE's
 // EV_EOF). Sends nothing. Returns 0 for other descriptors and when unsure.
 VISIBLE

@@ -1,6 +1,9 @@
 #ifndef NETWORK_NOSIGPIPE_H
 #define NETWORK_NOSIGPIPE_H
 
+#include <stdbool.h>
+#include <darling/emulation/conversion/signal/duct_signals.h>
+
 // SIGPIPE as XNU raises it: a send that fails with EPIPE (write, writev, sendto, sendmsg) raises SIGPIPE unless the
 // socket has SO_NOSIGPIPE set or the send asked for MSG_NOSIGNAL (bsd/kern/uipc_syscalls.c sendit(),
 // sys_socket.c soo_write()). Linux has no per-socket switch: it raises SIGPIPE for every EPIPE without MSG_NOSIGNAL.
@@ -57,5 +60,18 @@ void socket_nosigpipe_dup(int fd, int copy);
 
 // In the child of a fork, before it runs anything else.
 void socket_nosigpipe_atfork_child(void);
+
+// Around a host call that raises SIGPIPE and has no flag against it. begin
+// blocks the signal for this thread. end restores the mask, after taking back
+// the signal if the call may have raised it: it failed with EPIPE, or it wrote
+// less than asked because the reader went away in the middle. One that was
+// pending before stays.
+struct nosigpipe_guard
+{
+	linux_sigset_t mask;
+	bool pending;
+};
+void nosigpipe_guard_begin(struct nosigpipe_guard* guard);
+void nosigpipe_guard_end(const struct nosigpipe_guard* guard, bool may_have_raised);
 
 #endif // NETWORK_NOSIGPIPE_H

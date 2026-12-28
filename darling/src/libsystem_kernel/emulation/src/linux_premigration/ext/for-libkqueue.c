@@ -81,6 +81,12 @@ void _signal_unwatch_4libkqueue(int signum, int eventfd) {
 		sigexc_kqueue_unwatch(linux_signum, eventfd);
 };
 
+void _signal_taken_4libkqueue(int signum, int own_eventfd, int count) {
+	int linux_signum = signum_bsd_to_linux(signum);
+	if (linux_signum > 0 && count > 0)
+		sigexc_kqueue_taken(linux_signum, own_eventfd, count);
+};
+
 static int socket_int_option(int fd, int name) {
 	int value = 0;
 	unsigned int len = sizeof(value);

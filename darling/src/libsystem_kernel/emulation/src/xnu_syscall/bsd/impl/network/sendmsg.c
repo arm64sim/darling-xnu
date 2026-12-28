@@ -8,11 +8,13 @@
 #include <darling/emulation/conversion/network/duct.h>
 #include <darling/emulation/conversion/network/getsockopt.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/signal/sigexc.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/writev.h>
 
 extern void *malloc(__SIZE_TYPE__ size);
 extern void free(void* ptr);
@@ -34,6 +36,7 @@ long sys_sendmsg_nocancel(int socket, const struct bsd_msghdr* msg, int flags)
 static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int flags, bool cancelable)
 {
 	int ret, linux_flags;
+	uintptr_t interruptions = sigexc_interruptions();
 	struct linux_msghdr lmsg;
 	struct linux_cmsghdr* lchdr = NULL;
 	struct bsd_sockaddr* xname;
@@ -115,6 +118,10 @@ static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int fla
 		// XNU's error, and its SIGPIPE: Linux raised none (socktables.h)
 		ret = socket_send_failed(socket, ret, flags & BSD_MSG_NOSIGNAL, 0);
 	}
+
+	// (the first part has carried the control data)
+	if (ret > 0)
+		ret = iovec_write_rest(socket, msg->msg_iov, msg->msg_iovlen, ret, flags, cancelable, interruptions);
 
 	if (lchdr != NULL)
 		free(lchdr);

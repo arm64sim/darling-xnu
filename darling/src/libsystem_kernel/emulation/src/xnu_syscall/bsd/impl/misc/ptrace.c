@@ -11,6 +11,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
 #include <darling/emulation/conversion/signal/duct_signals.h>
+#include <darling/emulation/conversion/signal/sigaction.h>
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/process/wait4.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/process/waitid.h>
@@ -29,20 +30,17 @@ extern int getpid(void);
 #define TRACEE_MAX 64
 #define LINUX_POLLIN 0x0001
 
-LINUX_ABI_BEGIN
+// Filled in natively also in the big-endian ppc build: linux_abi_call() converts what ppoll() takes (linux_abi.h).
 struct linux_pollfd_tracee {
 	int fd;
 	short events;
 	short revents;
 };
-LINUX_ABI_END
 
-LINUX_ABI_BEGIN
 struct linux_timespec_tracee {
 	long tv_sec;
 	long tv_nsec;
 };
-LINUX_ABI_END
 
 // Processes this process attached to; 0 marks a free slot.
 static int tracees[TRACEE_MAX];
@@ -234,13 +232,19 @@ long ptrace_wait_tracee_stop(int pid, int* bsd_status)
 		if (p == 0 || (pid != -1 && pid != p))
 			continue;
 		// a tracee that is gone or no longer ours has no stop to report; its exit is reported by wait4 as before
-		if (dserver_rpc_take_sigexc_stop(p, &signal) >= 0 && signal != 0)
+		if (dserver_rpc_take_sigexc_stop(p, &signal) >= 0 && signal > 0)
 		{
 			*bsd_status = 0x7f | (signal << 8);
 			return p;
 		}
 	}
 	return 0;
+}
+
+// The stop of an attach. The target handles it (SIGSTKFLT) also if its signals are not reported to the debugger yet.
+static void send_attach_stop(int pid)
+{
+	LINUX_SYSCALL(__NR_kill, pid, LINUX_SIGSTKFLT);
 }
 
 // A process started with POSIX_SPAWN_START_SUSPENDED waits for SIGCONT with its signals blocked, so it cannot run the
@@ -269,6 +273,30 @@ static bool is_child_of_caller(int pid)
 	return sys_waitid_nocancel(1 /* P_PID */, pid, NULL, BSD_WNOHANG | BSD_WEXITED | BSD_WSTOPPED | BSD_WCONTINUED | BSD_WNOWAIT) >= 0;
 }
 
+// Marks `pid` as traced the classic way (PT_ATTACH, PT_TRACE_ME): darlingserver holds it at each signal
+static void trace_classic(int pid)
+{
+	int ret = dserver_rpc_ptrace_classic(pid);
+	if (ret < 0) {
+		__simple_printf("dserver_rpc_ptrace_classic failed internally: %d", ret);
+		__simple_abort();
+	}
+}
+
+// PT_CONTINUE and PT_DETACH of a classically traced process, which darlingserver holds. *classic says whether
+// `pid` is one; if not, nothing was done.
+static long ptrace_resume(int pid, int data, bool detach, bool* classic)
+{
+	int ret = dserver_rpc_ptrace_resume(pid, data, detach, classic);
+	// a process that does not exist is for the other path to report
+	if (ret < 0 || !*classic)
+	{
+		*classic = false;
+		return 0;
+	}
+	return errno_linux_to_bsd(-ret);
+}
+
 // PT_CONTINUE as XNU (bsd/kern/mach_process.c) answers it: the target resumes, and a non-zero `data` is delivered
 // to it as a signal. Only addr == (caddr_t)1 ("continue where it stopped") is supported, as there.
 static long ptrace_continue(int pid, void* addr, int data)
@@ -276,6 +304,14 @@ static long ptrace_continue(int pid, void* addr, int data)
 	// never the kernel or launchd, and never a process group: kill() treats pid <= 0 specially
 	if (pid < 2)
 		return -EPERM;
+
+	if (addr == (void*) 1 && (unsigned) data < NSIG)
+	{
+		bool classic = false;
+		long result = ptrace_resume(pid, data, false, &classic);
+		if (classic)
+			return result;
+	}
 
 	long ret = sys_kill(pid, 0, 1);
 	if (ret < 0 && ret != -EPERM)
@@ -312,7 +348,10 @@ static long ptrace_continue(int pid, void* addr, int data)
 		dserver_rpc_take_sigexc_stop(pid, &stop_signal);
 
 	// resume first: a stop signal passed in `data` must stop the target again, not be cancelled by the SIGCONT
-	ret = sys_kill(pid, SIGCONT, 1);
+	struct linux_siginfo resume = { .si_signo = LINUX_SIGCONT, .si_code = SIGEXC_SI_RESUME };
+	ret = LINUX_SYSCALL(__NR_rt_sigqueueinfo, pid, LINUX_SIGCONT, &resume);
+	if (ret < 0)
+		ret = errno_linux_to_bsd(ret);
 	if (ret >= 0 && data != 0)
 		ret = sys_kill(pid, data, 1);
 	return ret;
@@ -339,6 +378,8 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 				__simple_abort();
 			}
 			ret = errno_linux_to_bsd(-ret);
+			if (ret == 0)
+				trace_classic(getpid());
 			
 			//return ret;
 			cmd = "PT_PTRACE_ME"; break;
@@ -372,7 +413,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 			}
 
 			tracee_add(pid);
-			sys_kill(pid, SIGSTOP, 1);
+			send_attach_stop(pid);
 			resume_stopped_at_start(pid);
 
 			ret = dserver_rpc_ptrace_sigexc(pid, true);
@@ -394,16 +435,27 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 			}
 			ret = errno_linux_to_bsd(-ret);
 			if (ret == 0) {
-				// the signal-based variant of PT_ATTACHEXC: the target is stopped,
-				// and PT_CONTINUE resumes it
+				// the target is stopped, and PT_CONTINUE resumes it
+				trace_classic(pid);
 				tracee_add(pid);
-				sys_kill(pid, SIGSTOP, 1);
+				send_attach_stop(pid);
 				resume_stopped_at_start(pid);
 			}
 			cmd = "PT_ATTACH"; break;
 		}
 		case XNU_PT_DETACH:
 		{
+			// XNU continues the process as PT_CONTINUE does, signal included (black-box, macOS 10.14.4)
+			bool classic = false;
+			long result = (unsigned) data < NSIG ? ptrace_resume(pid, data, true, &classic) : 0;
+			if (classic)
+			{
+				if (result == 0)
+					tracee_remove(pid);
+				ret = result;
+				cmd = "PT_DETACH"; break;
+			}
+
 			// Tell the tracee to restore original application signal handlers.
 			//linux_sigqueue(pid, SIGNAL_SIGEXC_TOGGLE, SIGRT_MAGIC_DISABLE_SIGEXC);
 

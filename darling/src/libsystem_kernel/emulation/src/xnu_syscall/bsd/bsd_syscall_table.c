@@ -56,6 +56,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/getrlimit.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/getrusage.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/iopolicysys.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/memorystatus_get_level.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/kdebug_trace.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/mac_syscall.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/os_fault_with_payload.h>
@@ -542,6 +543,7 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[448] = sys_disconnectx, // x86Sim
 	[450] = sys_socket_delegate, // x86Sim: Network.framework's flow sockets
 	[451] = sys_x86sim_telemetry, // x86Sim Align 1
+	[453] = sys_memorystatus_get_level,
 	[461] = sys_getattrlistbulk,
 	[462] = sys_clonefileat,
 	[463] = sys_openat,

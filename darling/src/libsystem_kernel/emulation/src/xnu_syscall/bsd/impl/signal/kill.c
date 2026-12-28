@@ -1,6 +1,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
 
+#include <stdbool.h>
 #include <sys/errno.h>
+#include <sys/signal.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -33,6 +35,13 @@ long sys_kill(int pid, int signum, int posix)
 	linux_signum = signum_bsd_to_linux(signum);
 	if (signum && !linux_signum)
 		return -EINVAL;
+
+	// A process whose signals are reported to a debugger has to handle a SIGSTOP itself (SIGSTKFLT). Any other is
+	// stopped by the kernel, which also keeps the order: a SIGCONT that follows ends the stop. For a process group
+	// the question is whether there is any such process.
+	bool reported = false;
+	if (signum == SIGSTOP && dserver_rpc_signals_reported(pid > 0 ? pid : 0, &reported) >= 0 && !reported)
+		linux_signum = LINUX_SIGSTOP;
 
 	// x86Sim: kill(-1), kill(0) and killpg (pid < -1) are sent by darlingserver in a container without a PID namespace
 	// (non-root mode), where the kernel's would reach every process of the user on the host: a guest stopping
