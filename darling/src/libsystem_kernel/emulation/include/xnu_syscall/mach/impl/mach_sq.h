@@ -26,6 +26,9 @@ bool mach_sq_msg(mach_msg_header_t* msg, mach_msg_option_t option, mach_msg_size
 // keeps its name. NULL without a region.
 const uint32_t* mach_sq_name_ended(mach_port_name_t name);
 
+// Whether `name` is a send right to a voucher now, as far as this task can tell; false: ask darlingserver.
+bool mach_sq_is_voucher(mach_port_name_t name);
+
 // from the suspend and sigexc signal handlers, for a signal not caused by this thread: if the thread is
 // between making a message visible and waking its waiter, keeps the signal to be raised again right
 // after the wake and returns true (the handler then returns at once)

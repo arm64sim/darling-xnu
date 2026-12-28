@@ -16,6 +16,7 @@
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 
 #include <darlingserver/rpc-supplement.h>
 
@@ -197,7 +198,7 @@ static inline void dserver_rpc_spin_record(struct dserver_rpc_spin_state* state,
 
 // A send to an address looks the server's socket up by its path every time, more than half of the call. The thread's
 // socket is connected at its first send instead: a new one (a thread's, a fork child's) says so with ENOTCONN.
-static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+static long int dserver_rpc_hooks_send_connected(int socket, const dserver_rpc_hooks_msghdr_t* message) {
 	dserver_rpc_hooks_msghdr_t connected = *message;
 	connected.msg_name = NULL;
 	connected.msg_namelen = 0;
@@ -211,6 +212,20 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
 	LINUX_SYSCALL(__NR_connect, socket, message->msg_name, message->msg_namelen);
 #endif
 	return dserver_rpc_hooks_send_raw(socket, message);
+};
+
+#ifdef DSERVER_RPC_VOUCHER_WITH_NEXT_CALL
+extern bool __dserver_rpc_vouchers_wait; // a thread of this process has used dserver_rpc_voucher_with_next_call()
+long int __dserver_rpc_hooks_send_with_voucher(int socket, const dserver_rpc_hooks_msghdr_t* message);
+#endif
+
+static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+#ifdef DSERVER_RPC_VOUCHER_WITH_NEXT_CALL
+	if (__atomic_load_n(&__dserver_rpc_vouchers_wait, __ATOMIC_RELAXED)) {
+		return __dserver_rpc_hooks_send_with_voucher(socket, message);
+	}
+#endif
+	return dserver_rpc_hooks_send_connected(socket, message);
 };
 
 #ifndef VARIANT_DYLD

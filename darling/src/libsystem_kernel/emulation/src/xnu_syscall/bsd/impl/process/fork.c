@@ -13,6 +13,7 @@
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/duct_errno.h>
@@ -166,6 +167,7 @@ long sys_fork(void)
 		dserver_ring_postfork_child();
 		psynch_inproc_postfork_child(&psynch_sigmask);
 		mach_sq_postfork_child();
+		dserver_rpc_voucher_postfork_child();
 		mach_lazy_set_postfork_child();
 		// darlingserver's thread for it is a new one
 		_pthread_setspecific_direct(__PTK_DARLING_SELF_QOS, NULL);

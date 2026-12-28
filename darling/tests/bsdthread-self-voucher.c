@@ -99,6 +99,16 @@ int main(void)
     CHECK(set(port) == ENOENT && set(MACH_PORT_DEAD) == ENOENT, "a name that is no voucher");
     CHECK(set(a) == 0 && set(port) == ENOENT && get() == a, "a refused set changes nothing");
 
+    // a set that waits for the thread's next call: the last one counts, a refused one after it changes nothing, and the thread
+    // keeps a voucher whose name it releases right after
+    CHECK(set(a) == 0 && set(MACH_PORT_NULL) == 0 && set(b) == 0 && get() == b, "the last of three");
+    CHECK(set(b) == 0 && set(a) == 0 && set(port) == ENOENT && get() == a, "a set, then a refused one");
+    CHECK(set(b) == 0 && set(MACH_PORT_NULL) == 0 && set(port) == ENOENT && get() == MACH_PORT_NULL, "none, then a refused one");
+    mach_port_name_t own = create(3);
+    CHECK(set(own) == 0 && set(MACH_PORT_NULL) == 0 && set(own) == 0, "a voucher of its own");
+    release((void*)(uintptr_t)own);
+    CHECK(get() != MACH_PORT_NULL, "the thread's voucher went with its name");
+
     // the thread's voucher changed another way
     thread_t self = mach_thread_self();
     CHECK(thread_set_mach_voucher(self, b) == KERN_SUCCESS && get() == b, "thread_set_mach_voucher");

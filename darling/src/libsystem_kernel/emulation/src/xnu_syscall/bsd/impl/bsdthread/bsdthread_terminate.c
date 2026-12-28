@@ -9,6 +9,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 #include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/other/mach/lkm.h>
@@ -38,6 +39,8 @@ long sys_bsdthread_terminate(void* stackaddr, unsigned long freesize, int port,
 
 	// likewise its alternate signal stack
 	sigexc_thread_exit();
+
+	dserver_rpc_voucher_forget();
 
 	semaphore_signal_trap_impl(join_sem);
 

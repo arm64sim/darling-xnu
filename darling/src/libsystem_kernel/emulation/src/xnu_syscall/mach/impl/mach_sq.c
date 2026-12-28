@@ -82,6 +82,11 @@ const uint32_t* mach_sq_name_ended(mach_port_name_t name)
 	return NULL;
 }
 
+bool mach_sq_is_voucher(mach_port_name_t name)
+{
+	return false;
+}
+
 #else // !VARIANT_DYLD
 
 #define SQ_FUTEX_WAIT_BITSET      9
@@ -161,6 +166,11 @@ static inline bool sq_ready(void)
 const uint32_t* mach_sq_name_ended(mach_port_name_t name)
 {
 	return sq_ready() ? dsq_name_ended(&sq_view, name) : NULL;
+}
+
+bool mach_sq_is_voucher(mach_port_name_t name)
+{
+	return name != MACH_PORT_NULL && sq_ready() && __atomic_load_n(dsq_voucher_name(&sq_view, name), __ATOMIC_ACQUIRE) == name;
 }
 
 static void* sq_map(int fd, unsigned long size, int prot)
