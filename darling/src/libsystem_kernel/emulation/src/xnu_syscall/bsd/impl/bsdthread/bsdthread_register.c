@@ -1,3 +1,4 @@
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
 
 #include <sys/errno.h>
@@ -120,6 +121,7 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
 		void* funarg, unsigned long stack_addr, unsigned int flags)
 {
+	dserver_rpc_voucher_forget(); // of an earlier thread with this id
 	sigexc_thread_setup();
 
 	set_thread_handles((uintptr_t) self);
@@ -213,6 +215,7 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 {
 	uintptr_t sp;
 
+	dserver_rpc_voucher_forget(); // of an earlier thread with this id
 	sigexc_thread_setup();
 	// x86Sim: remember where this thread entered _start_wqthread, so a reused thread can
 	// re-enter on the same (empty) stack, see wqueue_entry_point_asm_jump_entry_stack

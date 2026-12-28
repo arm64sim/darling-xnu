@@ -16,6 +16,7 @@
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 
 #include <darlingserver/rpc-supplement.h>
 
@@ -213,16 +214,14 @@ static long int dserver_rpc_hooks_send_connected(int socket, const dserver_rpc_h
 	return dserver_rpc_hooks_send_raw(socket, message);
 };
 
-#if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
-#define DSERVER_RPC_SELF_VOUCHER 1
-extern _Bool __dserver_rpc_self_voucher_unsent; // a thread of this process has had __PTK_DARLING_SELF_VOUCHER_UNSENT
-// Sends a call with the voucher the thread has set since its last one (bsdthread_ctl.c), if there is one.
+#ifdef DSERVER_RPC_VOUCHER_WITH_NEXT_CALL
+extern bool __dserver_rpc_vouchers_wait; // a thread of this process has used dserver_rpc_voucher_with_next_call()
 long int __dserver_rpc_hooks_send_with_voucher(int socket, const dserver_rpc_hooks_msghdr_t* message);
 #endif
 
 static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
-#ifdef DSERVER_RPC_SELF_VOUCHER
-	if (__atomic_load_n(&__dserver_rpc_self_voucher_unsent, __ATOMIC_RELAXED)) {
+#ifdef DSERVER_RPC_VOUCHER_WITH_NEXT_CALL
+	if (__atomic_load_n(&__dserver_rpc_vouchers_wait, __ATOMIC_RELAXED)) {
 		return __dserver_rpc_hooks_send_with_voucher(socket, message);
 	}
 #endif

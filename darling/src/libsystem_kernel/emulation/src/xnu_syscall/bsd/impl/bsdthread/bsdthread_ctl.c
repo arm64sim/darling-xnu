@@ -3,6 +3,7 @@
 
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_ctl.h>
 #include <darling/emulation/linux_premigration/resources/dserver-rpc-ring.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-voucher.h>
 #include <darling/emulation/common/tsd.h>
 
 #include <mach/kern_return.h>
@@ -20,10 +21,6 @@
 #include <pthread/bsdthread_private.h>
 #include <pthread/priority_private.h>
 
-#if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
-extern _Bool __dserver_rpc_self_voucher_unsent; // dserver-rpc-defs.c
-#endif
-
 // libdispatch also sets the voucher the thread has already. Then there is nothing to do as long as the name has been a
 // send right all the time since: it still names the voucher darlingserver keeps for the thread.
 static long set_self_voucher(mach_port_name_t voucher)
@@ -34,25 +31,17 @@ static long set_self_voucher(mach_port_name_t voucher)
 			(uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SELF_VOUCHER) == voucher)
 		return 0;
 
-#if defined(__LP64__) && !defined(VARIANT_DYLD) && !defined(LINUX_ABI_GUEST_BIG_ENDIAN)
 	// Only the thread itself can ask for its voucher, with an RPC, and libdispatch sets one or two for each work item. So a set
-	// that can't fail waits for the thread's next RPC, which takes it along (dserver-rpc-defs.c). The thread
-	// keeps the right meanwhile, as libdispatch does: a voucher whose last right another thread releases before is not set.
-	if (voucher == MACH_PORT_NULL || mach_sq_is_voucher(voucher)) {
-		__atomic_store_n(&__dserver_rpc_self_voucher_unsent, true, __ATOMIC_RELAXED);
-		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER, (void*)(uintptr_t)voucher);
-		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_COUNT, (void*)count);
-		_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_UNSENT, (void*)(1ul << 32 | voucher));
-		return 0;
+	// that can't fail waits for the thread's next RPC, which takes it along. The thread keeps the right meanwhile, as
+	// libdispatch does: a voucher whose last right another thread releases before is not set.
+	if ((voucher != MACH_PORT_NULL && !mach_sq_is_voucher(voucher)) || !dserver_rpc_voucher_with_next_call(voucher)) {
+		// (one that waits goes along with this call: the thread keeps it when this one is refused)
+		int status = dserver_rpc_thread_set_voucher(voucher);
+		if (status < 0)
+			return errno_linux_to_bsd(status);
+		if (status != KERN_SUCCESS)
+			return -ENOENT;
 	}
-#endif
-	// (an unsent one goes along: the thread keeps it when this one is refused)
-
-	int status = dserver_rpc_thread_set_voucher(voucher);
-	if (status < 0)
-		return errno_linux_to_bsd(status);
-	if (status != KERN_SUCCESS)
-		return -ENOENT;
 	_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER, (void*)(uintptr_t)voucher);
 	_pthread_setspecific_direct(__PTK_DARLING_SELF_VOUCHER_COUNT, (void*)count);
 	return 0;
